@@ -1,0 +1,16 @@
+mtgrep
+Copyright (C) 2025 mtgrep contributors
+License: GNU AGPL-3.0 (see LICENSE)
+
+Portions of this project are adapted from fnd v0.5.0
+(commit 491a92b, https://github.com/.../fnd, licensed under GNU AGPL-3.0),
+specifically directory traversal/work queue mechanisms, ignore rule handling,
+SIMD runtime dispatch helpers, output buffering and memory-safety patterns.
+
+Reference source snapshots are included in docs/code_sample with their original
+file headers and source paths. Per AGPL-3.0, redistribution of modified versions
+must make the corresponding source available under the same license.
+
+Third-party runtime dependency:
+- libpcre2-8 (BSD-3-Clause) for the current PCRE2 regex backend (scheduled for
+  optional replacement in TODO.md).

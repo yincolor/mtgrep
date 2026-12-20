@@ -1,0 +1,76 @@
+# Changelog
+
+## 0.1.0
+
+### Added
+- C11/CMake project with `mtgrepcore` static library, `mtgrep` CLI, unit/fuzz
+  tests, Python differential integration tests, benchmark harness and man page.
+- Dual compatibility modes on one shared pipeline:
+  - default `grep` mode targeting GNU grep 3.12 common subset (BRE/ERE/PCRE2/F,
+    recursive `-r/-R`, stdin, context, count/list, colors, exit codes);
+  - `--mode ripgrep` targeting ripgrep 16.0.0 common subset (recursive by
+    default, `.gitignore/.ignore/.rgignore`, hidden/ignore/glob/type filters,
+    CRLF, null output, heading, passthru, `--files`).
+- Mode-aware CLI prescan for conflicting short options and explicit exit-2
+  errors for unsupported options.
+- Multi-threaded traversal with two-lane priority queue (file batches before
+  directories), lazy helper thread creation, file-batch splitting, symlink
+  follow with cycle/broken-link detection, `-j` thread control and default
+  logical-CPU threads.
+- Streaming reader with 256KiB chunks, large-file chunked mmap fast path (with
+  `MTGREP_NO_MMAP=1` fallback), binary NUL detection, chunk-boundary handling
+  and final-line-without-newline semantics.
+- PCRE2 8-bit JIT regex backend with conservative mandatory-literal prefilter,
+  plain-literal regex fast path, BRE/ERE translation, Rust-superset validation
+  in ripgrep mode, fixed-string word/line matching and AVX2/scalar runtime
+  dispatch (`MTGREP_SIMD=0`).
+- Buffered per-worker output with record-atomic writes, EPIPE handling and
+  grep/ripgrep default color escape sequences.
+- Ignore chain with parent/global/custom ignore files, `.git/info/exclude`,
+  nested repo boundaries/require-git semantics, `.rgignore`, and fnd-derived
+  glob matcher.
+- Benchmark harness comparing GNU grep, ripgrep, mtgrep grep mode and mtgrep
+  ripgrep mode together across a thread ladder (1,2,4,8,...,logical CPUs) with
+  output/exit-code validation, rusage metrics, baseline JSON and regression
+  checking (`bench/baseline_small.json`).
+- Documentation: README, TODO (unimplemented options and PCRE2 replacement
+  plan), NOTICE, CHANGELOG, bench README, man page and implementation notes.
+
+### TODO.md §2 command-line options (implemented)
+- ripgrep mode: `--replace/-r`, `--json`, `--multiline/-U/--multiline-dotall`,
+  `--search-zip/-z` (gzip/xz native, bzip2/zstd external), `--pre/--pre-glob`,
+  `--encoding/-E` (iconv + BOM auto), `--sort/--sortr/--sort-files`,
+  `--mmap/--no-mmap`, `--hyperlink-format`, `--hostname-bin`, `--colors`,
+  `--engine`, `--auto-hybrid-regex`, `--debug/--trace/--stats/--pcre2-version`,
+  `--in/--in0`, `--max-bytes`, `--stop-on-nonmatch`, `--trim`, `--vimgrep`,
+  `--field-context-separator`, `--no-context-separator`, `--null-data`,
+  `--no-ignore-vcs/-dot/-exclude/-files/-messages`, `--no-crlf`, `--no-config`
+  (+ `RIPGREP_CONFIG_PATH`), `--generate`, size-limit options, full 231-entry
+  builtin type list matching rg 16 `--type-list`.
+- grep mode: `--null-data/-z`, `--include/--exclude/--exclude-dir/--exclude-from`,
+  `-T/--initial-tab`, `--label`, `--directories`, `--group-separator`/
+  `--no-group-separator`, and POSIX leftmost-longest `-o` match spans via PCRE2
+  DFA in grep mode.
+- Integration suite expanded to 498 differential/invariant checks; sanitizers,
+  TSan, valgrind, cppcheck and scan-build re-verified clean.
+
+### TODO.md §2.2 follow-up
+- Native LZ4/Brotli `--search-zip` decompression via dlopen runtime libraries
+  (`liblz4.so.1`, `libbrotlidec.so.1`), LZ4 magic / `.br` extension detection,
+  external-command fallback, and compressed-input extension/error detection.
+- Multiline gaps: `-U` with `-z`/`-E`/`--passthru`/`-v --passthru`/`-x`/`-m`/
+  `--count-matches`/`--vimgrep`/`--null-data`, JSON replacement fields, max-count
+  limits, and delimiter-aware line indexing/output.
+- `--colors`: ANSI256 decimal/hex parsing, validation and rg-compatible error
+  messages; `--json`: binary `bytes_searched`, `--binary`, `--files`, `--stats`
+  stream alignment; `--files` empty-result exit code 1.
+- `--ignore-file` patterns relative to CWD; `--in`/`--in0` interleaving;
+  `--hostname-bin` failure fallback; `--max-bytes` statistics alignment;
+  grep `-D/--devices`; config-only ripgrep mode handling.
+- Integration suite expanded to 556 differential/invariant checks; build and
+  ctest (unit, fuzz_smoke, integration) pass.
+
+### Verified
+- Release ctest: unit, fuzz smoke, integration differential suite (556 checks).
+- ASan/UBSan/LSan and TSan builds, valgrind, cppcheck/scan-build (see README).
+- `python3 bench/bench.py --quick` run against local ripgrep/grep.

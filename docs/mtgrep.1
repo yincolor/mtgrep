@@ -1,0 +1,316 @@
+.TH MTGREP 1 "2025-12" "mtgrep 0.1.0" "User Commands"
+.SH NAME
+mtgrep \- multi-threaded grep with grep and ripgrep compatible modes
+.SH SYNOPSIS
+.B mtgrep
+[\fIOPTION\fR]... \fIPATTERN\fR [\fIPATH\fR]...
+.br
+.B mtgrep
+\fB\-\-mode=ripgrep\fR [\fIOPTION\fR]... \fIPATTERN\fR [\fIPATH\fR]...
+.br
+.B mtgrep
+\fB\-\-mode=ripgrep\fR \fB\-\-files\fR [\fIOPTION\fR]... [\fIPATH\fR]...
+.SH DESCRIPTION
+.B mtgrep
+is a Linux C11 multi-threaded text search tool.  It has two external modes that
+share the same traversal, streaming search, matching and output pipeline.
+.PP
+The default mode is compatible with the common subset of GNU grep 3.12: no
+recursive search unless \fB\-r\fR/\fB\-R\fR is given, stdin is searched when no
+PATH is provided, ignore files are not used, BRE is the default pattern syntax,
+and \fB\-L\fR means files-without-match.
+.PP
+With \fB\-\-mode=ripgrep\fR, behavior follows ripgrep 16.0.0 for the implemented
+subset: PATH defaults to the current directory, hidden entries and
+\fB.gitignore\fR/\fB.ignore\fR/\fB.rgignore\fR are respected, binary files are
+skipped during traversal, \fB\-L\fR means follow symlinks, and \fB\-h\fR is
+help.  Unimplemented options exit with status 2 and a clear error.
+.PP
+By default worker threads equal the number of available logical CPUs
+(\fB\-j 0\fR is automatic).  Output order between files is not guaranteed, but
+lines within a file are emitted in increasing order and individual records are
+never interleaved.
+.SH COMMON OPTIONS
+.TP
+.BR \-e ", " \-\-regexp =\fIPATTERN\fR
+Add a pattern (repeatable; patterns are ORed).
+.TP
+.BR \-f ", " \-\-file =\fIFILE\fR
+Read patterns from FILE (one per line).
+.TP
+.BR \-F ", " \-\-fixed\-strings
+Treat patterns as literal strings.
+.TP
+.BR \-i ", " \-\-ignore\-case
+Case-insensitive ASCII matching.
+.TP
+.BR \-S ", " \-\-smart\-case
+(ripgrep mode) Case-insensitive unless a pattern contains an ASCII uppercase letter.
+.TP
+.BR \-v ", " \-\-invert\-match
+Select non-matching lines.
+.TP
+.BR \-w ", " \-\-word\-regexp
+Match whole words only.
+.TP
+.BR \-x ", " \-\-line\-regexp
+Match whole lines only.
+.TP
+.BR \-n ", " \-\-line\-number
+Show line numbers.  Ripgrep mode defaults to line numbers on TTY and no line
+numbers when piped.
+.TP
+.BR \-b ", " \-\-byte\-offset
+Show byte offsets.
+.TP
+.BR \-o ", " \-\-only\-matching
+Print only matched text.
+.TP
+.BR \-c ", " \-\-count
+Print per-file selected-line counts.
+.TP
+.BR \-l ", " \-\-files\-with\-matches
+List files with matches.
+.TP
+.BR \-L
+In grep mode: files-without-match.  In ripgrep mode: follow symlinks.
+.TP
+.BR \-q ", " \-\-quiet
+Suppress output and stop at the first match.
+.TP
+.BR \-m ", " \-\-max\-count =\fINUM\fR
+Stop after NUM selected lines per file (0 selects none).
+.TP
+.BR \-A ", " \-\-after\-context =\fINUM\fR
+.TP
+.BR \-B ", " \-\-before\-context =\fINUM\fR
+.TP
+.BR \-C ", " \-\-context =\fINUM\fR
+Context lines.
+.TP
+.BR \-H ", " \-\-with\-filename
+Always print file names.
+.TP
+.BR \-h
+In grep mode: suppress file names.  In ripgrep mode: show help.
+.TP
+.BR \-a ", " \-\-text
+Search binary files as text.
+.TP
+.BR \-\-color =\fInever|always|auto\fR
+Colorize output (grep mode defaults to never; ripgrep mode auto).
+.TP
+.BR \-j ", " \-\-threads =\fINUM\fR
+Worker threads; 0 means available logical CPUs.
+.TP
+.BR \-r ", " \-\-recursive
+(grep mode) Recurse into directories.
+.TP
+.BR \-R ", " \-\-dereference\-recursive
+(grep mode) Recurse and follow symlinks.
+.TP
+.BR \-\-mode =\fIgrep|ripgrep\fR
+Select mode (default grep).
+.TP
+.BR \-V ", " \-\-version
+Print version.
+.TP
+.BR \-\-help
+Print help.
+.SH RIPGREP MODE FILTERING
+.TP
+.BR \-g ", " \-\-glob =\fIGLOB\fR
+Include/exclude files by glob (leading \fB!\fR negates; positive globs override
+hidden/ignore filters for matching files).
+.TP
+.BR \-G ", " \-\-glob\-not =\fIGLOB\fR
+Exclude files by glob.
+.TP
+.B \-\-iglob=\fIGLOB\fR
+Case-insensitive glob.
+.TP
+.BR \-t ", " \-\-type =\fITYPE\fR
+.TP
+.BR \-T ", " \-\-type\-not =\fITYPE\fR
+Include/exclude file types (c, cpp, go, js, ts, json, md, py, rust, sh, txt,
+yaml, css, html, java, php, xml, toml, ruby, make).
+.TP
+.B \-\-type\-add=\fINAME:GLOB[,GLOB...]\fR
+Add a custom type definition.
+.TP
+.B \-\-type\-clear=\fITYPE\fR
+Remove a type definition.
+.TP
+.B \-\-type\-list
+List known types.
+.TP
+.B \-\-hidden
+Search hidden files and directories.
+.TP
+.B \-\-no\-ignore
+Disable ignore files.
+.TP
+.B \-\-no\-require\-git
+Respect .gitignore even outside git repositories.
+.TP
+.B \-\-ignore\-file=\fIPATH\fR
+Load extra ignore rules.
+.TP
+.BR \-u ", " \-\-unrestricted
+Repeatable: -u disables ignores, -uu also searches hidden files, -uuu also
+enables binary search messages.
+.TP
+.BR \-d ", " \-\-max\-depth =\fINUM\fR
+Limit directory depth.
+.TP
+.B \-\-max\-filesize=\fISIZE\fR
+Skip larger files (K/M/G suffixes).
+.TP
+.B \-\-one\-file\-system
+Do not cross filesystem boundaries.
+.TP
+.BR \-L ", " \-\-follow
+Follow symbolic links (reports broken links and loops with exit status 2).
+.SH OUTPUT OPTIONS
+.TP
+.BR \-0 ", " \-\-null
+Use NUL after file names (grep uses \fB\-Z\fR).
+.TP
+.BR \-\-column
+Show column numbers (implies line numbers in this implementation).
+.TP
+.BR \-\-heading ", " \-\-no\-heading
+Show a path heading before each file.
+.TP
+.B \-\-passthru
+Print all lines (matching lines highlighted when colored).
+.TP
+.B \-\-include\-zero
+Include zero counts with \fB\-c\fR/\fB\-\-count\-matches\fR.
+.TP
+.B \-\-count\-matches
+Count individual matches instead of lines.
+.TP
+.B \-\-files
+List files that would be searched (no pattern required).
+.TP
+.B \-\-files\-without\-match
+List files with no selected lines.
+.TP
+.BR \-M ", " \-\-max\-columns =\fINUM\fR
+Omit matching lines longer than NUM columns (line terminator counted);
+\fB\-\-max\-columns\-preview\fR shows a truncated prefix instead.
+.TP
+.B \-\-crlf
+Support CRLF line terminators; unterminated final lines get CRLF output.
+.TP
+.BR \-\-context\-separator=\fISTR\fR
+.TP
+.BR \-\-field\-match\-separator=\fISTR\fR
+.TP
+.BR \-\-path\-separator=\fICHAR\fR
+Output separators.
+.TP
+.B \-\-binary
+(ripgrep mode) Search binary files and report binary matches with file prefixes.
+.SH ADDITIONAL OPTIONS
+These options are implemented on top of the compatible subsets above.
+.TP
+.BR \-r ", " \-\-replace =\fIREPLACEMENT\fR
+(ripgrep mode) Replace matches in printed output; supports `$1`, `${name}`,
+`$$`, `-o` and `--passthru`.
+.TP
+.BR \-U ", " \-\-multiline ", " \-\-multiline\-dotall
+(ripgrep mode) Match across line boundaries; `--multiline-dotall` enables dotall.
+.TP
+.BR \-z ", " \-\-search\-zip
+(ripgrep mode) Decompress gzip/xz (libs) or bzip2/zstd (external command) and
+search; `-z` in grep mode is `--null-data`.
+.TP
+.BR \-E ", " \-\-encoding =\fIENC\fR
+(ripgrep mode) Convert input using iconv; default auto-detects UTF-8/16/32 BOM.
+.TP
+.BR \-\-pre =\fICOMMAND\fR ", " \-\-pre\-glob =\fIGLOB\fR
+(ripgrep mode) Pipe files through a preprocessor command.
+.TP
+.BR \-\-json
+(ripgrep mode) Emit ripgrep-style JSON Lines (begin/match/context/end/summary).
+.TP
+.BR \-\-sort =\fIKEY\fR ", " \-\-sortr =\fIKEY\fR
+(ripgrep mode) Sort by path/modified/accessed/created/none.
+.TP
+.BR \-\-mmap ", " \-\-no\-mmap
+(ripgrep mode) Force the chunked mmap path or disable it (default: 64KiB
+streaming read; mmap is opt-in).
+.TP
+.BR \-\-hyperlink\-format =\fIFORMAT\fR ", " \-\-hostname\-bin =\fICMD\fR
+(ripgrep mode) Emit OSC-8 hyperlinks around printed paths when color is on.
+.TP
+.BR \-\-colors =\fISPEC\fR
+(ripgrep mode) Customize path/line/column/match/highlight color attributes.
+.TP
+.BR \-\-engine =\fIENGINE\fR ", " \-\-auto\-hybrid\-regex
+(ripgrep mode) Select default/auto/pcre2 regex engine behavior.
+.TP
+.BR \-\-stats ", " \-\-debug ", " \-\-trace ", " \-\-pcre2\-version
+Diagnostics and version information.
+.TP
+.BR \-\-in =\fIFILE\fR ", " \-\-in0 =\fIFILE\fR
+(ripgrep mode) Read search paths from a file (newline or NUL separated).
+.TP
+.BR \-\-max\-bytes =\fINUM\fR
+(ripgrep mode) Limit bytes read/search per file.
+.TP
+.BR \-\-stop\-on\-nonmatch
+(ripgrep mode) Stop reading a file after a non-matching line following a match.
+.TP
+.BR \-\-vimgrep ", " \-\-trim ", " \-\-field\-context\-separator =\fISEP\fR
+(ripgrep mode) Per-match vimgrep output, leading whitespace trimming, and
+context field separators.
+.TP
+.BR \-\-no\-ignore\-vcs ", " \-\-no\-ignore\-dot ", " \-\-no\-ignore\-exclude ", " \-\-no\-ignore\-files
+(ripgrep mode) Disable individual ignore sources.
+.TP
+.BR \-\-no\-context\-separator ", " \-\-null\-data ", " \-\-no\-crlf ", " \-\-no\-multiline
+(ripgrep mode) Output/line-terminator negations; `--null-data` is also valid in
+grep mode.
+.TP
+.BR \-\-no\-config ", " \-\-generate =\fIKIND\fR
+(ripgrep mode) Disable `RIPGREP_CONFIG_PATH`; generate man/completions.
+.TP
+.BR \-\-include \fIGLOB\fR ", " \-\-exclude \fIGLOB\fR ", " \-\-exclude\-dir \fIGLOB\fR ", " \-\-exclude\-from \fIFILE\fR
+(grep mode) File/directory name filtering.
+.TP
+.BR \-T ", " \-\-initial\-tab ", " \-\-label =\fILABEL\fR
+(grep mode) Tab-aligned prefixed output and stdin label.
+.TP
+.BR \-\-directories =\fIACTION\fR ", " \-\-group\-separator =\fISEP\fR ", " \-\-no\-group\-separator
+(grep mode) Directory action and context group separators.
+.SH REGULAR EXPRESSIONS
+Patterns are executed in 8-bit/byte mode (no PCRE2 UTF/UCP).  Grep mode
+translates BRE/ERE (plus GNU extensions) to PCRE2.  Ripgrep mode uses PCRE2 with
+conservative validation of look-around/backreferences without \fB\-P\fR and a
+plain-literal fast path; full Rust regex Unicode semantics are not yet
+implemented (see TODO.md).
+.SH ENVIRONMENT
+.TP
+.B MTGREP_SIMD=0|scalar
+Force scalar fallback instead of runtime AVX2 dispatch.
+.TP
+.B MTGREP_NO_MMAP=1
+Disable the mmap fast path and use read() streaming (the default).
+.TP
+.B MTGREP_CHUNK_SIZE=N
+Read/mmap chunk size in bytes (default 65536; 4096..8388608).
+.TP
+.B MTGREP_STATS=1
+Write search statistics to stderr.
+.SH EXIT STATUS
+0 if a match was found, 1 if none, 2 on usage/regex/root I/O errors.
+Signals terminate with 128+signal after cleanup.  EPIPE is handled without
+hanging or crashing.
+.SH SEE ALSO
+.BR grep (1),
+.BR rg (1)
+.SH LICENSE
+GNU AGPL-3.0.  Portions adapted from fnd v0.5.0 (AGPL-3.0); see NOTICE.

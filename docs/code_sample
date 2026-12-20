@@ -1,0 +1,5129 @@
+# fnd 参考代码合集（mtgrep / AGPL-3.0）
+
+来源：/opt/code/C/fnd（fnd v0.5.0，commit 491a92b，AGPL-3.0）
+用途：供 mtgrep 实现时阅读、改编与复用；不是可直接整体编译的独立库。
+许可证：本文件中的所有 fnd 代码均沿用 GNU AGPL-3.0，见仓库根目录 LICENSE。
+内存安全规范见 ../docs/memory-safety-guide.md 与 ../IMPLEMENTATION.md。
+
+包含的参考模块及用途：
+- src/fnd.h         公共类型与 entry kind；mtgrep 可参考其结构体/命名风格
+- src/util.[ch]     checked 分配、路径处理、时间/CPU 工具（路径函数部分可参考）
+- src/fastscan.[ch] AVX2 运行时分派 + 标量回退的字面量/ASCII CI 扫描核心
+- src/glob.[ch]     glob/**/!/锚定匹配；用于 -g/--glob 与 ignore
+- src/regex.[ch]    PCRE2 JIT、mandatory literal 前缀提取、线程局部匹配
+- src/ignore.[ch]   .gitignore/.ignore/.fdignore/嵌套仓库/全局忽略链（mtgrep 需加 .rgignore）
+- src/queue.[ch]    Chase-Lev 双端队列与并发窃取（注意保留单元素 CAS 的正确性）
+- src/output.[ch]   256KB worker 输出缓冲、write_all、EPIPE/EINTR、颜色基础（grep 需改格式）
+- src/uring.[ch]    可选 io_uring 运行时探测/提交/回收/同步回退（mtgrep 先不强制用）
+- src/traverse.[ch] 目录遍历主参考：getdents64、分片、工作窃取、惰性线程、dirfd 链、
+                    路径缓冲、批量 statx、early-stop 清理；含大量 find/fd 专属逻辑，
+                    mtgrep 应抽取通用机制并重写为 grep 文件批次/搜索调度
+
+改编注意事项（详见 ../IMPLEMENTATION.md）：
+1. 不要直接整文件复制运行：traverse.c/output.c 依赖 fnd options/expr/find 语义；
+   需要按 mtgrep 的 options、file batch、search/output 记录模型裁剪。
+2. fnd 使用 .fdignore，mtgrep 需改为 .rgignore 并保持 ripgrep 语义。
+3. fnd 的 CLI 是 fd/find 双模式；mtgrep 只保留 grep 语义，退出码对齐 ripgrep（0/1/2）。
+4. 保留 AGPL-3.0 许可与出处说明；若修改后分发，需要按 AGPL 提供对应源码。
+5. 复制后需重新跑 ASan/UBSan/LSan、TSan、fuzz、与 rg 的差分测试和 bench 性能门禁。
+
+==============================================================================
+FILE: src/fnd.h
+SOURCE: /opt/code/C/fnd/src/fnd.h
+==============================================================================
+#ifndef FND_H
+#define FND_H
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdatomic.h>
+#include <sys/stat.h>
+
+#define FND_VERSION "0.5.0"
+
+/* Entry classification shared across modules. */
+enum entry_kind {
+    KIND_UNKNOWN = 0,
+    KIND_FILE,
+    KIND_DIR,
+    KIND_SYMLINK,
+    KIND_SOCKET,
+    KIND_PIPE,
+    KIND_BLOCK,
+    KIND_CHAR,
+    KIND_ERROR
+};
+
+#define KIND_BIT(k) (1u << (unsigned)(k))
+
+struct expr;
+struct exclude_list;
+struct ignore_set;
+struct exec_spec;
+
+struct options {
+    bool find_mode;
+
+    /* Traversal semantics */
+    bool show_hidden;
+    bool ignore_enabled;
+    bool require_git;
+    bool ignore_parent;
+    bool follow;           /* -L, follow all symlinks */
+    bool follow_cmdline;   /* find -H, follow only command line symlinks */
+    bool no_follow;        /* find -P */
+    uint32_t max_depth;    /* UINT32_MAX = unlimited */
+    uint32_t min_depth;
+
+    /* Matching / output */
+    bool print0;
+    bool absolute_path;
+    bool full_path;
+    bool quiet;
+    bool stats;
+    bool print_root;       /* find mode: evaluate the root itself */
+    bool prune_matches;    /* fd --prune: skip descending matched dirs */
+    bool one_file_system;  /* fd --one-file-system / find -xdev */
+    int strip_cwd_prefix;  /* 0 auto, 1 always, 2 never */
+    bool strip_cwd_prefix_set;
+    char *format;          /* fd --format template */
+    bool list_details;     /* fd --list-details */
+    int hyperlink_mode;    /* 0 never (default), 1 always, 2 auto */
+    bool depth_first;      /* find -depth */
+    bool find_has_action;  /* explicit find action suppresses default print */
+    uint32_t batch_size;   /* fd --batch-size (0 = unlimited) */
+    bool parallel_exec;    /* find --parallel-exec: parallelize batch exec */
+    struct exec_spec *fd_exec; /* fd --exec / --exec-batch */
+    int threads;           /* 0 = auto (available logical CPUs) */
+    int color_mode;        /* 0 auto, 1 always, 2 never */
+    int64_t max_results;   /* -1 = unlimited */
+
+    char **ignore_files;
+    size_t n_ignore_files;
+    bool global_ignore;
+
+    char **roots;
+    size_t nroots;
+    bool implicit_root;    /* no root given, default "." but suppress "./" prefix */
+
+    struct expr *expr;
+    bool expr_needs_stat;
+    struct exclude_list *excludes;
+
+    /* Tuning */
+    uint32_t shard_chunk;
+};
+
+struct worker_stats {
+    uint64_t dirs_opened;
+    uint64_t getdents_calls;
+    uint64_t entries_scanned;
+    uint64_t statx_sync;
+    uint64_t statx_uring_requests;
+    uint64_t statx_uring_batches;
+    uint64_t uring_fallbacks;
+    uint64_t outputs;
+    uint64_t errors;
+    uint64_t err_enoent;
+    uint64_t err_eacces;
+    uint64_t err_eloop;
+    uint64_t err_other;
+    uint64_t pruned_dirs;
+    uint64_t pruned_entries;
+    uint64_t ns_scan;
+    uint64_t ns_match;
+    uint64_t ns_stat;
+    uint64_t ns_output;
+    uint64_t ns_worker_wall;
+    uint64_t ns_idle;
+    uint64_t ns_busy;
+};
+
+static inline unsigned kind_from_dtype(unsigned char dt) {
+    /* Linux DT_* values */
+    switch (dt) {
+    case 4:  return KIND_DIR;
+    case 8:  return KIND_FILE;
+    case 10: return KIND_SYMLINK;
+    case 12: return KIND_SOCKET;
+    case 1:  return KIND_PIPE;
+    case 6:  return KIND_BLOCK;
+    case 2:  return KIND_CHAR;
+    default: return KIND_UNKNOWN;
+    }
+}
+
+static inline unsigned kind_from_mode(unsigned mode) {
+    switch (mode & S_IFMT) {
+    case S_IFREG: return KIND_FILE;
+    case S_IFDIR: return KIND_DIR;
+    case S_IFLNK: return KIND_SYMLINK;
+    case S_IFSOCK: return KIND_SOCKET;
+    case S_IFIFO: return KIND_PIPE;
+    case S_IFBLK: return KIND_BLOCK;
+    case S_IFCHR: return KIND_CHAR;
+    default: return KIND_UNKNOWN;
+    }
+}
+
+#endif
+
+==============================================================================
+FILE: src/util.h
+SOURCE: /opt/code/C/fnd/src/util.h
+==============================================================================
+#ifndef FND_UTIL_H
+#define FND_UTIL_H
+
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+void *xmalloc(size_t n);
+void *xcalloc(size_t n, size_t sz);
+void *xrealloc(void *p, size_t n);
+char *xstrdup(const char *s);
+char *xstrndup(const char *s, size_t n);
+
+/* Join two path fragments, collapsing the separator when needed. */
+char *path_join(const char *a, const char *b);
+
+/* Lexically normalize a path into an absolute path (no symlink resolution). */
+char *lexical_abs(const char *path);
+
+/* Strip trailing slashes, except for "/". Returns newly allocated string. */
+char *path_trim_slashes(const char *path);
+
+const char *path_basename(const char *path);
+
+int physical_cores(void);
+int available_cpus(void);
+
+uint64_t now_realtime_ns(void);
+uint64_t now_monotonic_ns(void);
+
+bool parse_u64(const char *s, uint64_t *out);
+
+/* Returns true if pattern contains no ASCII uppercase letters. */
+bool str_no_upper(const char *s);
+
+/* Parse durations like 10s, 5m, 2h, 1d, 2w, 1y, words (min/day/week/...),
+   optionally chained. */
+int64_t parse_duration_seconds(const char *s, bool *ok);
+
+/* Parse an absolute time point: @epoch, YYYY-MM-DD, YYYY-MM-DD HH:MM[:SS],
+   YYYY-MM-DDTHH:MM[:SS]. */
+bool parse_date_time(const char *s, int64_t *sec, long *nsec);
+
+#endif
+
+==============================================================================
+FILE: src/util.c
+SOURCE: /opt/code/C/fnd/src/util.c
+==============================================================================
+#include "util.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <errno.h>
+#include <time.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <limits.h>
+#include <sched.h>
+
+void *xmalloc(size_t n) {
+    void *p = malloc(n ? n : 1);
+    if (!p) {
+        fputs("fnd: out of memory\n", stderr);
+        abort();
+    }
+    return p;
+}
+
+void *xcalloc(size_t n, size_t sz) {
+    void *p = calloc(n ? n : 1, sz ? sz : 1);
+    if (!p) {
+        fputs("fnd: out of memory\n", stderr);
+        abort();
+    }
+    return p;
+}
+
+void *xrealloc(void *p, size_t n) {
+    void *q = realloc(p, n ? n : 1);
+    if (!q) {
+        fputs("fnd: out of memory\n", stderr);
+        abort();
+    }
+    return q;
+}
+
+char *xstrdup(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *p = xmalloc(n);
+    memcpy(p, s, n);
+    return p;
+}
+
+char *xstrndup(const char *s, size_t n) {
+    char *p = xmalloc(n + 1);
+    memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+char *path_join(const char *a, const char *b) {
+    if (!a || !*a)
+        return xstrdup(b);
+    if (!b || !*b)
+        return xstrdup(a);
+    size_t al = strlen(a);
+    while (al > 1 && a[al - 1] == '/')
+        al--;
+    size_t bl = strlen(b);
+    bool need_slash = !(al == 1 && a[0] == '/');
+    char *out = xmalloc(al + (need_slash ? 1 : 0) + bl + 1);
+    memcpy(out, a, al);
+    size_t pos = al;
+    if (need_slash)
+        out[pos++] = '/';
+    memcpy(out + pos, b, bl);
+    out[pos + bl] = '\0';
+    return out;
+}
+
+char *path_trim_slashes(const char *path) {
+    size_t n = strlen(path);
+    while (n > 1 && path[n - 1] == '/')
+        n--;
+    return xstrndup(path, n);
+}
+
+const char *path_basename(const char *path) {
+    if (!path)
+        return "";
+    size_t n = strlen(path);
+    while (n > 1 && path[n - 1] == '/')
+        n--;
+    const char *end = path + n;
+    const char *p = end;
+    while (p > path && p[-1] != '/')
+        p--;
+    return p;
+}
+
+char *lexical_abs(const char *path) {
+    char *full;
+    if (!path || !*path) {
+        char *cwd = getcwd(NULL, 0);
+        if (!cwd)
+            return xstrdup("/");
+        return cwd;
+    }
+    if (path[0] == '/') {
+        full = xstrdup(path);
+    } else {
+        char *cwd = getcwd(NULL, 0);
+        if (!cwd) {
+            free(cwd);
+            return xstrdup(path);
+        }
+        full = path_join(cwd, path);
+        free(cwd);
+    }
+
+    size_t flen = strlen(full);
+    char **parts = xmalloc((flen / 2 + 2) * sizeof(char *));
+    size_t nparts = 0;
+    char *save = NULL;
+    char *copy = xstrdup(full);
+    /* Split on '/' manually to avoid strtok confusion. */
+    char *p = copy;
+    while (*p) {
+        while (*p == '/')
+            p++;
+        if (!*p)
+            break;
+        char *start = p;
+        while (*p && *p != '/')
+            p++;
+        if (*p)
+            *p++ = '\0';
+        if (strcmp(start, ".") == 0) {
+            continue;
+        } else if (strcmp(start, "..") == 0) {
+            if (nparts > 0)
+                nparts--;
+        } else {
+            parts[nparts++] = start;
+        }
+    }
+    free(save);
+
+    size_t total = 1;
+    for (size_t i = 0; i < nparts; i++)
+        total += strlen(parts[i]) + 1;
+    char *out = xmalloc(total + 1);
+    size_t pos = 0;
+    out[pos++] = '/';
+    for (size_t i = 0; i < nparts; i++) {
+        size_t l = strlen(parts[i]);
+        memcpy(out + pos, parts[i], l);
+        pos += l;
+        if (i + 1 < nparts)
+            out[pos++] = '/';
+    }
+    out[pos] = '\0';
+    free(parts);
+    free(copy);
+    free(full);
+    return out;
+}
+
+int available_cpus(void) {
+#ifdef CPU_COUNT
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        int n = CPU_COUNT(&set);
+        if (n > 0)
+            return n;
+    }
+#endif
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 1;
+}
+
+int physical_cores(void) {
+    /* Read topology core_id / physical_package_id for each online cpu. */
+    DIR *d = opendir("/sys/devices/system/cpu");
+    if (d) {
+        struct { int pkg; int core; } seen[1024];
+        size_t nseen = 0;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strncmp(de->d_name, "cpu", 3) != 0 || !isdigit((unsigned char)de->d_name[3]))
+                continue;
+            char path[512];
+            snprintf(path, sizeof(path),
+                     "/sys/devices/system/cpu/%s/topology/core_id", de->d_name);
+            FILE *f = fopen(path, "r");
+            if (!f)
+                continue;
+            int core = -1;
+            if (fscanf(f, "%d", &core) != 1) {
+                fclose(f);
+                continue;
+            }
+            fclose(f);
+            snprintf(path, sizeof(path),
+                     "/sys/devices/system/cpu/%s/topology/physical_package_id", de->d_name);
+            int pkg = 0;
+            f = fopen(path, "r");
+            if (f) {
+                if (fscanf(f, "%d", &pkg) != 1)
+                    pkg = 0;
+                fclose(f);
+            }
+            bool dup = false;
+            for (size_t i = 0; i < nseen; i++) {
+                if (seen[i].pkg == pkg && seen[i].core == core) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup && nseen < sizeof(seen) / sizeof(seen[0]))
+                seen[nseen++] = (typeof(seen[0])){ pkg, core };
+        }
+        closedir(d);
+        if (nseen > 0)
+            return (int)nseen;
+    }
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 1;
+}
+
+uint64_t now_realtime_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+uint64_t now_monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+bool parse_u64(const char *s, uint64_t *out) {
+    if (!s || !*s)
+        return false;
+    uint64_t v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9')
+            return false;
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > (UINT64_MAX - d) / 10)
+            return false;
+        v = v * 10 + d;
+    }
+    *out = v;
+    return true;
+}
+
+bool str_no_upper(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p >= 'A' && *p <= 'Z')
+            return false;
+    }
+    return true;
+}
+
+int64_t parse_duration_seconds(const char *s, bool *ok) {
+    *ok = false;
+    if (!s || !*s)
+        return 0;
+    int64_t total = 0;
+    const char *p = s;
+    while (*p) {
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (!isdigit((unsigned char)*p))
+            return 0;
+        errno = 0;
+        char *end = NULL;
+        unsigned long long v = strtoull(p, &end, 10);
+        if (errno || end == p)
+            return 0;
+        p = end;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        int64_t mult = 1;
+        if (*p && !isdigit((unsigned char)*p)) {
+            const char *u = p;
+            while (*p && isalpha((unsigned char)*p))
+                p++;
+            size_t ul = (size_t)(p - u);
+            char unit[16];
+            if (ul >= sizeof(unit))
+                return 0;
+            for (size_t i = 0; i < ul; i++)
+                unit[i] = (char)tolower((unsigned char)u[i]);
+            unit[ul] = '\0';
+            if (strcmp(unit, "s") == 0 || strcmp(unit, "sec") == 0 ||
+                strcmp(unit, "second") == 0 || strcmp(unit, "seconds") == 0) {
+                mult = 1;
+            } else if (strcmp(unit, "m") == 0 || strcmp(unit, "min") == 0 ||
+                       strcmp(unit, "minute") == 0 ||
+                       strcmp(unit, "minutes") == 0) {
+                mult = 60;
+            } else if (strcmp(unit, "h") == 0 || strcmp(unit, "hr") == 0 ||
+                       strcmp(unit, "hour") == 0 ||
+                       strcmp(unit, "hours") == 0) {
+                mult = 3600;
+            } else if (strcmp(unit, "d") == 0 || strcmp(unit, "day") == 0 ||
+                       strcmp(unit, "days") == 0) {
+                mult = 86400;
+            } else if (strcmp(unit, "w") == 0 || strcmp(unit, "week") == 0 ||
+                       strcmp(unit, "weeks") == 0) {
+                mult = 7 * 86400;
+            } else if (strcmp(unit, "y") == 0 || strcmp(unit, "year") == 0 ||
+                       strcmp(unit, "years") == 0) {
+                mult = 365 * 86400;
+            } else if (strcmp(unit, "mo") == 0 || strcmp(unit, "month") == 0 ||
+                       strcmp(unit, "months") == 0) {
+                mult = 30 * 86400;
+            } else {
+                return 0;
+            }
+        }
+        if (v > (unsigned long long)(INT64_MAX / mult))
+            return 0;
+        int64_t add = (int64_t)v * mult;
+        if (total > INT64_MAX - add)
+            return 0;
+        total += add;
+    }
+    *ok = true;
+    return total;
+}
+
+bool parse_date_time(const char *s, int64_t *sec, long *nsec) {
+    if (!s || !*s)
+        return false;
+    if (nsec)
+        *nsec = 0;
+    if (s[0] == '@') {
+        char *end = NULL;
+        errno = 0;
+        double d = strtod(s + 1, &end);
+        if (errno || end == s + 1 || *end)
+            return false;
+        if (d < 0)
+            return false;
+        int64_t whole = (int64_t)d;
+        if (sec)
+            *sec = whole;
+        if (nsec)
+            *nsec = (long)((d - (double)whole) * 1e9 + 0.5);
+        return true;
+    }
+    struct tm tm;
+    memset(&tm, 0, sizeof(tm));
+    tm.tm_isdst = -1;
+    const char *formats[] = {
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d",
+        NULL
+    };
+    for (int i = 0; formats[i]; i++) {
+        memset(&tm, 0, sizeof(tm));
+        tm.tm_isdst = -1;
+        char *end = strptime(s, formats[i], &tm);
+        if (end && *end == '\0') {
+            time_t t = mktime(&tm);
+            if (t == (time_t)-1)
+                return false;
+            if (sec)
+                *sec = (int64_t)t;
+            return true;
+        }
+    }
+    return false;
+}
+
+==============================================================================
+FILE: src/fastscan.h
+SOURCE: /opt/code/C/fnd/src/fastscan.h
+==============================================================================
+#ifndef FND_FASTSCAN_H
+#define FND_FASTSCAN_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+/* Low-risk literal prefilter helpers. Case-sensitive search uses the platform
+   memchr/memmem (SIMD inside glibc); ASCII case-insensitive search has an
+   optional runtime-dispatched AVX2 path with a scalar fallback. */
+bool fnd_contains(const char *hay, size_t hlen,
+                  const char *needle, size_t nlen);
+bool fnd_contains_ci(const char *hay, size_t hlen,
+                     const char *needle, size_t nlen);
+bool fnd_eq_ci(const char *a, const char *b, size_t n);
+
+/* "avx2" or "scalar"; initialized lazily on first fastscan use. */
+const char *fnd_simd_name(void);
+
+#endif
+
+==============================================================================
+FILE: src/fastscan.c
+SOURCE: /opt/code/C/fnd/src/fastscan.c
+==============================================================================
+#include "fastscan.h"
+#include <string.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdatomic.h>
+#include <pthread.h>
+
+#if defined(__x86_64__) && defined(FND_ENABLE_SIMD) && \
+    (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define FND_X86_AVX2_DISPATCH 1
+#else
+#define FND_X86_AVX2_DISPATCH 0
+#endif
+
+#define SIMD_AUTO (-1)
+#define SIMD_SCALAR 0
+#define SIMD_AVX2 1
+
+static _Atomic int g_simd_mode = SIMD_AUTO;
+static pthread_once_t g_simd_once = PTHREAD_ONCE_INIT;
+
+static inline unsigned char ascii_fold(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static void simd_mode_init(void) {
+    int mode = SIMD_SCALAR;
+    const char *env = getenv("FND_SIMD");
+    bool forced_off = env && (strcmp(env, "0") == 0 ||
+                              strcmp(env, "scalar") == 0);
+#if FND_X86_AVX2_DISPATCH
+    if (!forced_off) {
+        __builtin_cpu_init();
+        if (__builtin_cpu_supports("avx2"))
+            mode = SIMD_AVX2;
+    }
+#else
+    (void)forced_off;
+#endif
+    atomic_store_explicit(&g_simd_mode, mode, memory_order_release);
+}
+
+static inline int simd_mode(void) {
+    int mode = atomic_load_explicit(&g_simd_mode, memory_order_acquire);
+    if (__builtin_expect(mode != SIMD_AUTO, 1))
+        return mode;
+    pthread_once(&g_simd_once, simd_mode_init);
+    return atomic_load_explicit(&g_simd_mode, memory_order_acquire);
+}
+
+const char *fnd_simd_name(void) {
+    return simd_mode() == SIMD_AVX2 ? "avx2" : "scalar";
+}
+
+static inline const char *find_ci_scalar(const char *hay, size_t hlen,
+                                         const char *needle, size_t nlen) {
+    if (nlen == 0)
+        return hay;
+    if (nlen > hlen)
+        return NULL;
+    unsigned char first = ascii_fold((unsigned char)needle[0]);
+    size_t last = hlen - nlen;
+    for (size_t i = 0; i <= last; i++) {
+        if (ascii_fold((unsigned char)hay[i]) != first)
+            continue;
+        size_t j = 1;
+        while (j < nlen &&
+               ascii_fold((unsigned char)hay[i + j]) ==
+                   ascii_fold((unsigned char)needle[j]))
+            j++;
+        if (j == nlen)
+            return hay + i;
+    }
+    return NULL;
+}
+
+static inline bool eq_ci_scalar(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (ascii_fold((unsigned char)a[i]) !=
+            ascii_fold((unsigned char)b[i]))
+            return false;
+    }
+    return true;
+}
+
+#if FND_X86_AVX2_DISPATCH
+
+__attribute__((target("avx2")))
+static inline __m256i avx2_fold_ascii(__m256i v) {
+    const __m256i lower_bound = _mm256_set1_epi8('A' - 1);
+    const __m256i upper_bound = _mm256_set1_epi8('Z' + 1);
+    __m256i is_upper = _mm256_and_si256(
+        _mm256_cmpgt_epi8(v, lower_bound),
+        _mm256_cmpgt_epi8(upper_bound, v));
+    return _mm256_or_si256(v, _mm256_and_si256(is_upper,
+                                               _mm256_set1_epi8(0x20)));
+}
+
+__attribute__((target("avx2")))
+static bool eq_ci_avx2(const char *a, const char *b, size_t n) {
+    size_t i = 0;
+    while (i + 32 <= n) {
+        __m256i va = avx2_fold_ascii(
+            _mm256_loadu_si256((const __m256i *)(const void *)(a + i)));
+        __m256i vb = avx2_fold_ascii(
+            _mm256_loadu_si256((const __m256i *)(const void *)(b + i)));
+        __m256i diff = _mm256_xor_si256(va, vb);
+        if (!_mm256_testz_si256(diff, diff))
+            return false;
+        i += 32;
+    }
+    for (; i < n; i++) {
+        if (ascii_fold((unsigned char)a[i]) !=
+            ascii_fold((unsigned char)b[i]))
+            return false;
+    }
+    return true;
+}
+
+__attribute__((target("avx2")))
+static const char *find_ci_avx2(const char *hay, size_t hlen,
+                                const char *needle, size_t nlen) {
+    if (nlen == 0)
+        return hay;
+    if (nlen > hlen)
+        return NULL;
+    unsigned char first = ascii_fold((unsigned char)needle[0]);
+    __m256i vfirst = _mm256_set1_epi8((char)first);
+    size_t last = hlen - nlen;
+    size_t i = 0;
+    while (i + 32 <= hlen && i <= last) {
+        __m256i hv = avx2_fold_ascii(
+            _mm256_loadu_si256((const __m256i *)(const void *)(hay + i)));
+        __m256i eq = _mm256_cmpeq_epi8(hv, vfirst);
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(eq);
+        while (mask) {
+            unsigned bit = (unsigned)__builtin_ctz(mask);
+            if (i + bit > last)
+                break;
+            if (nlen == 1)
+                return hay + i + bit;
+            if (eq_ci_scalar(hay + i + bit, needle, nlen))
+                return hay + i + bit;
+            mask &= mask - 1;
+        }
+        i += 32;
+    }
+    for (; i <= last; i++) {
+        if (ascii_fold((unsigned char)hay[i]) != first)
+            continue;
+        if (nlen == 1 || eq_ci_scalar(hay + i, needle, nlen))
+            return hay + i;
+    }
+    return NULL;
+}
+
+#endif /* FND_X86_AVX2_DISPATCH */
+
+bool fnd_contains(const char *hay, size_t hlen,
+                  const char *needle, size_t nlen) {
+    if (nlen == 0)
+        return true;
+    if (nlen > hlen)
+        return false;
+    if (nlen == 1)
+        return memchr(hay, needle[0], hlen) != NULL;
+    return memmem(hay, hlen, needle, nlen) != NULL;
+}
+
+bool fnd_contains_ci(const char *hay, size_t hlen,
+                     const char *needle, size_t nlen) {
+    if (nlen == 0)
+        return true;
+    if (nlen > hlen)
+        return false;
+#if FND_X86_AVX2_DISPATCH
+    if (simd_mode() == SIMD_AVX2 && hlen >= 32)
+        return find_ci_avx2(hay, hlen, needle, nlen) != NULL;
+#endif
+    return find_ci_scalar(hay, hlen, needle, nlen) != NULL;
+}
+
+bool fnd_eq_ci(const char *a, const char *b, size_t n) {
+    if (n <= 16)
+        return eq_ci_scalar(a, b, n);
+#if FND_X86_AVX2_DISPATCH
+    if (simd_mode() == SIMD_AVX2)
+        return eq_ci_avx2(a, b, n);
+#endif
+    return eq_ci_scalar(a, b, n);
+}
+
+==============================================================================
+FILE: src/glob.h
+SOURCE: /opt/code/C/fnd/src/glob.h
+==============================================================================
+#ifndef FND_GLOB_H
+#define FND_GLOB_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+enum glob_kind {
+    GLOB_GENERAL = 0,
+    GLOB_EXACT,
+    GLOB_PREFIX,
+    GLOB_SUFFIX,
+    GLOB_CONTAINS
+};
+
+struct glob_pat {
+    char *poly;      /* human readable pattern, for debugging */
+    char *lit;       /* literal used by fast paths */
+    size_t lit_len;
+    enum glob_kind kind;
+    bool ci;
+    bool path_mode;
+    bool valid;
+};
+
+void glob_init(struct glob_pat *g, const char *pattern, bool ci, bool path_mode);
+void glob_free(struct glob_pat *g);
+
+/* str may not be NUL terminated for the _n variants. */
+bool glob_match_n(const struct glob_pat *g, const char *str, size_t len);
+bool glob_match(const struct glob_pat *g, const char *str);
+
+/* Direct general matching, used by tests and simple call sites. */
+bool glob_match_raw(const char *pattern, const char *str, bool ci, bool path_mode);
+
+#endif
+
+==============================================================================
+FILE: src/glob.c
+SOURCE: /opt/code/C/fnd/src/glob.c
+==============================================================================
+#include "glob.h"
+#include "util.h"
+#include "fastscan.h"
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <limits.h>
+
+static bool has_meta(const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == '*' || c == '?' || c == '[' || c == '\\')
+            return true;
+    }
+    return false;
+}
+
+static unsigned char lc(unsigned char c, bool ci) {
+    return ci ? (unsigned char)tolower(c) : c;
+}
+
+void glob_init(struct glob_pat *g, const char *pattern, bool ci, bool path_mode) {
+    memset(g, 0, sizeof(*g));
+    g->poly = xstrdup(pattern ? pattern : "");
+    g->ci = ci;
+    g->path_mode = path_mode;
+    g->valid = true;
+    const char *p = g->poly;
+    size_t len = strlen(p);
+    if (!has_meta(p, len)) {
+        g->kind = GLOB_EXACT;
+        g->lit = xstrdup(p);
+        g->lit_len = len;
+        return;
+    }
+    /* Fast-path prefix/suffix/contains ignore the path separator semantics of
+       '*' in path_mode, so use the general matcher whenever path_mode is set. */
+    if (g->path_mode) {
+        g->kind = GLOB_GENERAL;
+        g->lit = xstrdup(p);
+        g->lit_len = len;
+        return;
+    }
+    if (len >= 1 && p[0] == '*' && !has_meta(p + 1, len - 1)) {
+        g->kind = GLOB_SUFFIX;
+        g->lit = xstrdup(p + 1);
+        g->lit_len = len - 1;
+        return;
+    }
+    if (len >= 1 && p[len - 1] == '*' && !has_meta(p, len - 1)) {
+        g->kind = GLOB_PREFIX;
+        g->lit = xstrndup(p, len - 1);
+        g->lit_len = len - 1;
+        return;
+    }
+    if (len >= 2 && p[0] == '*' && p[len - 1] == '*' &&
+        !has_meta(p + 1, len - 2)) {
+        g->kind = GLOB_CONTAINS;
+        g->lit = xstrndup(p + 1, len - 2);
+        g->lit_len = len - 2;
+        return;
+    }
+    g->kind = GLOB_GENERAL;
+    g->lit = xstrdup(p);
+    g->lit_len = len;
+}
+
+void glob_free(struct glob_pat *g) {
+    free(g->poly);
+    free(g->lit);
+    memset(g, 0, sizeof(*g));
+}
+
+static bool bytes_eq(const char *a, const char *b, size_t n, bool ci) {
+    if (!ci) {
+        if (n == 0)
+            return true;
+        if (n == 1)
+            return a[0] == b[0];
+        return memcmp(a, b, n) == 0;
+    }
+    return fnd_eq_ci(a, b, n);
+}
+
+static bool contains_bytes(const char *hay, size_t hlen,
+                           const char *needle, size_t nlen, bool ci) {
+    if (!ci)
+        return fnd_contains(hay, hlen, needle, nlen);
+    return fnd_contains_ci(hay, hlen, needle, nlen);
+}
+
+static bool match_class(const char **pp, unsigned char c, bool ci) {
+    const char *p = *pp + 1;
+    bool neg = false;
+    if (*p == '!' || *p == '^') {
+        neg = true;
+        p++;
+    }
+    bool matched = false;
+    bool first = true;
+    while (*p && (*p != ']' || first)) {
+        first = false;
+        unsigned char start;
+        if (*p == '\\' && p[1]) {
+            p++;
+            start = (unsigned char)*p++;
+        } else {
+            start = (unsigned char)*p++;
+        }
+        if (*p == '-' && p[1] && p[1] != ']') {
+            p++;
+            unsigned char end;
+            if (*p == '\\' && p[1]) {
+                p++;
+                end = (unsigned char)*p++;
+            } else {
+                end = (unsigned char)*p++;
+            }
+            if (start > end) {
+                unsigned char t = start;
+                start = end;
+                end = t;
+            }
+            unsigned char cc = lc(c, ci);
+            unsigned char lo = lc(start, ci);
+            unsigned char hi = lc(end, ci);
+            if (lo > hi) {
+                unsigned char t = lo;
+                lo = hi;
+                hi = t;
+            }
+            if (cc >= lo && cc <= hi)
+                matched = true;
+        } else {
+            if (lc(c, ci) == lc(start, ci))
+                matched = true;
+        }
+    }
+    if (*p == ']')
+        p++;
+    *pp = p;
+    return neg ? !matched : matched;
+}
+
+/* Index based general matcher; avoids copying non-NUL-terminated subjects. */
+static bool glob_rec_n(const char *p, const char *s, size_t slen, bool ci, bool path_mode) {
+    size_t si = 0;
+    while (*p) {
+        if (*p == '*') {
+            int stars = 0;
+            while (*p == '*') {
+                stars++;
+                p++;
+            }
+            bool dbl = stars >= 2;
+            if (path_mode && dbl && *p == '/') {
+                if (glob_rec_n(p + 1, s + si, slen - si, ci, path_mode))
+                    return true;
+                for (size_t q = si; q < slen; q++) {
+                    if (s[q] == '/' &&
+                        glob_rec_n(p + 1, s + q + 1, slen - q - 1, ci, path_mode))
+                        return true;
+                }
+                return false;
+            }
+            if (!path_mode || dbl) {
+                for (size_t q = si;; q++) {
+                    if (glob_rec_n(p, s + q, slen - q, ci, path_mode))
+                        return true;
+                    if (q == slen)
+                        return false;
+                }
+            } else {
+                for (size_t q = si;; q++) {
+                    if (glob_rec_n(p, s + q, slen - q, ci, path_mode))
+                        return true;
+                    if (q == slen || s[q] == '/')
+                        return false;
+                }
+            }
+        } else if (*p == '?') {
+            if (si >= slen || (path_mode && s[si] == '/'))
+                return false;
+            p++;
+            si++;
+        } else if (*p == '[') {
+            if (si >= slen || (path_mode && s[si] == '/'))
+                return false;
+            const char *pp = p;
+            bool m = match_class(&pp, (unsigned char)s[si], ci);
+            p = pp;
+            if (!m)
+                return false;
+            si++;
+        } else if (*p == '\\') {
+            p++;
+            if (!*p)
+                return si == slen;
+            if (si >= slen || lc((unsigned char)*p, ci) != lc((unsigned char)s[si], ci))
+                return false;
+            p++;
+            si++;
+        } else {
+            if (si >= slen || lc((unsigned char)*p, ci) != lc((unsigned char)s[si], ci))
+                return false;
+            p++;
+            si++;
+        }
+    }
+    return si == slen;
+}
+
+bool glob_match_raw(const char *pattern, const char *str, bool ci, bool path_mode) {
+    return glob_rec_n(pattern, str, strlen(str), ci, path_mode);
+}
+
+bool glob_match_n(const struct glob_pat *g, const char *str, size_t len) {
+    if (!g || !g->valid)
+        return false;
+    switch (g->kind) {
+    case GLOB_EXACT:
+        return len == g->lit_len && bytes_eq(str, g->lit, len, g->ci);
+    case GLOB_PREFIX:
+        return len >= g->lit_len && bytes_eq(str, g->lit, g->lit_len, g->ci);
+    case GLOB_SUFFIX:
+        return len >= g->lit_len &&
+               bytes_eq(str + len - g->lit_len, g->lit, g->lit_len, g->ci);
+    case GLOB_CONTAINS:
+        return contains_bytes(str, len, g->lit, g->lit_len, g->ci);
+    case GLOB_GENERAL:
+    default:
+        return glob_rec_n(g->poly, str, len, g->ci, g->path_mode);
+    }
+}
+
+bool glob_match(const struct glob_pat *g, const char *str) {
+    return glob_match_n(g, str, strlen(str));
+}
+
+==============================================================================
+FILE: src/regex.h
+SOURCE: /opt/code/C/fnd/src/regex.h
+==============================================================================
+#ifndef FND_REGEX_H
+#define FND_REGEX_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+struct regex_pat {
+    void *code;   /* pcre2_code* */
+    char *pref_lit; /* optional mandatory literal prefilter */
+    size_t pref_len;
+    bool pref_ci;
+    bool jit;
+    bool valid;
+};
+
+struct regex_thread {
+    void *match_data;
+    void *match_context;
+    void *jit_stack;
+};
+
+bool regex_init(struct regex_pat *r, const char *pattern, bool ci, char **errmsg);
+void regex_free(struct regex_pat *r);
+
+void regex_thread_init(struct regex_thread *t);
+void regex_thread_free(struct regex_thread *t);
+
+bool regex_match(const struct regex_pat *r, struct regex_thread *t,
+                 const char *subject, size_t len);
+
+#endif
+
+==============================================================================
+FILE: src/regex.c
+SOURCE: /opt/code/C/fnd/src/regex.c
+==============================================================================
+#include "regex.h"
+#include "util.h"
+#include "fastscan.h"
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+#define PCRE2_CODE_UNIT_WIDTH 8
+#include <pcre2.h>
+
+/* Extract a conservative mandatory literal prefix.  If the pattern can match
+   without this prefix (e.g. top-level alternation or a quantified prefix
+   character), return NULL and let PCRE2 do all the work. */
+static char *regex_extract_literal(const char *pattern, bool ci, size_t *len_out,
+                                   bool *ci_out) {
+    if (!pattern || !*pattern)
+        return NULL;
+    int depth = 0;
+    bool in_class = false;
+    for (const char *p = pattern; *p; p++) {
+        if (*p == '\\') {
+            if (!p[1])
+                break;
+            p++;
+            continue;
+        }
+        if (in_class) {
+            if (*p == ']')
+                in_class = false;
+            continue;
+        }
+        if (*p == '[') {
+            in_class = true;
+            continue;
+        }
+        if (*p == '(') {
+            depth++;
+            continue;
+        }
+        if (*p == ')' && depth > 0) {
+            depth--;
+            continue;
+        }
+        if (*p == '|' && depth == 0)
+            return NULL;
+    }
+    const char *p = pattern;
+    if (*p == '^')
+        p++;
+    char *lit = xmalloc(strlen(p) + 1);
+    size_t len = 0;
+    while (*p) {
+        unsigned char c;
+        if (*p == '\\') {
+            if (!p[1])
+                break;
+            unsigned char n = (unsigned char)p[1];
+            if ((n >= '0' && n <= '9') ||
+                (n >= 'A' && n <= 'Z') || (n >= 'a' && n <= 'z'))
+                break;
+            c = n;
+            p += 2;
+        } else if (*p == '*' || *p == '?' || *p == '+' || *p == '{' ||
+                   *p == '}' || *p == '(' || *p == ')' || *p == '[' ||
+                   *p == ']' || *p == '|' || *p == '.' || *p == '^' ||
+                   *p == '$') {
+            break;
+        } else {
+            c = (unsigned char)*p++;
+        }
+        if (*p == '*' || *p == '+' || *p == '?' || *p == '{')
+            break;
+        if (ci && c >= 0x80) {
+            len = 0;
+            break;
+        }
+        lit[len++] = (char)c;
+    }
+    if (len == 0) {
+        free(lit);
+        return NULL;
+    }
+    lit[len] = '\0';
+    *len_out = len;
+    *ci_out = ci;
+    return lit;
+}
+
+bool regex_init(struct regex_pat *r, const char *pattern, bool ci, char **errmsg) {
+    memset(r, 0, sizeof(*r));
+    int errcode = 0;
+    PCRE2_SIZE erroffset = 0;
+    uint32_t options = 0;
+    if (ci)
+        options |= PCRE2_CASELESS;
+    pcre2_code *code = pcre2_compile((PCRE2_SPTR)pattern, PCRE2_ZERO_TERMINATED,
+                                     options, &errcode, &erroffset, NULL);
+    if (!code) {
+        PCRE2_UCHAR buf[256];
+        pcre2_get_error_message(errcode, buf, sizeof(buf));
+        size_t n = strlen(pattern) + strlen((char *)buf) + 128;
+        *errmsg = xmalloc(n);
+        snprintf(*errmsg, n, "invalid regex at offset %zu: %s",
+                 (size_t)erroffset, (char *)buf);
+        return false;
+    }
+    int jitret = pcre2_jit_compile(code, PCRE2_JIT_COMPLETE);
+    r->jit = (jitret == 0);
+    r->code = code;
+    r->pref_lit = regex_extract_literal(pattern, ci, &r->pref_len,
+                                        &r->pref_ci);
+    r->valid = true;
+    return true;
+}
+
+void regex_free(struct regex_pat *r) {
+    if (r->code)
+        pcre2_code_free((pcre2_code *)r->code);
+    free(r->pref_lit);
+    memset(r, 0, sizeof(*r));
+}
+
+void regex_thread_init(struct regex_thread *t) {
+    memset(t, 0, sizeof(*t));
+}
+
+/* Lazily allocate PCRE2 match data/JIT stack on the first regex use, so
+   pure glob/name queries do not pay for PCRE2 allocations per worker. */
+static void regex_thread_ensure(struct regex_thread *t) {
+    if (!t || t->match_data)
+        return;
+    t->match_data = pcre2_match_data_create(32, NULL);
+    t->match_context = pcre2_match_context_create(NULL);
+    t->jit_stack = pcre2_jit_stack_create(64 * 1024, 1024 * 1024, NULL);
+    if (t->match_context && t->jit_stack)
+        pcre2_jit_stack_assign((pcre2_match_context *)t->match_context, NULL,
+                               (pcre2_jit_stack *)t->jit_stack);
+}
+
+void regex_thread_free(struct regex_thread *t) {
+    if (t->jit_stack)
+        pcre2_jit_stack_free((pcre2_jit_stack *)t->jit_stack);
+    if (t->match_context)
+        pcre2_match_context_free((pcre2_match_context *)t->match_context);
+    if (t->match_data)
+        pcre2_match_data_free((pcre2_match_data *)t->match_data);
+    memset(t, 0, sizeof(*t));
+}
+
+bool regex_match(const struct regex_pat *r, struct regex_thread *t,
+                 const char *subject, size_t len) {
+    if (!r->valid || !t)
+        return false;
+    if (r->pref_lit) {
+        bool found = r->pref_ci
+                         ? fnd_contains_ci(subject, len, r->pref_lit,
+                                           r->pref_len)
+                         : fnd_contains(subject, len, r->pref_lit,
+                                        r->pref_len);
+        if (!found)
+            return false;
+    }
+    regex_thread_ensure(t);
+    if (!t->match_data)
+        return false;
+    int rc = pcre2_match((pcre2_code *)r->code, (PCRE2_SPTR)subject, len,
+                         0, 0, (pcre2_match_data *)t->match_data,
+                         (pcre2_match_context *)t->match_context);
+    return rc >= 0;
+}
+
+==============================================================================
+FILE: src/ignore.h
+SOURCE: /opt/code/C/fnd/src/ignore.h
+==============================================================================
+#ifndef FND_IGNORE_H
+#define FND_IGNORE_H
+
+#include "fnd.h"
+#include "glob.h"
+#include <stdbool.h>
+
+struct ignore_config {
+    bool require_git;
+    bool ignore_parent;
+    char **ignore_files;
+    size_t n_ignore_files;
+    bool global_ignore;
+};
+
+struct ignore_rule {
+    struct glob_pat glob;
+    bool negated;
+    bool dir_only;
+    bool match_path;   /* match relative path from base (anchored) */
+    bool is_git;       /* originated from .gitignore / .git/info/exclude */
+    bool is_global;    /* global git ignore (not dropped at nested repo) */
+};
+
+struct ignore_set {
+    struct ignore_set *parent;
+    atomic_int refcount;
+    char *base;
+    struct ignore_rule *rules;
+    size_t nrules;
+    bool repo_boundary; /* this directory is a git repository root */
+};
+
+/* Build the ancestor ignore chain for a root. */
+struct ignore_set *ignore_set_prepare_root(const char *root_abs,
+                                           const struct ignore_config *cfg,
+                                           bool *in_git_repo);
+
+/* Load ignore files from dir_abs (using dirfd) and chain them onto parent. */
+#define IGN_PRESENT_GITIGNORE 1u
+#define IGN_PRESENT_IGNORE    2u
+#define IGN_PRESENT_FDIGNORE  4u
+#define IGN_PRESENT_GIT       8u
+#define IGN_PRESENT_ALL       15u
+
+struct ignore_set *ignore_set_enter_mask(struct ignore_set *parent,
+                                         const char *dir_abs, int dirfd,
+                                         bool *in_git_repo,
+                                         const struct ignore_config *cfg,
+                                         unsigned present_mask);
+struct ignore_set *ignore_set_enter(struct ignore_set *parent,
+                                    const char *dir_abs, int dirfd,
+                                    bool *in_git_repo,
+                                    const struct ignore_config *cfg);
+
+struct ignore_set *ignore_set_ref(struct ignore_set *s);
+void ignore_set_unref(struct ignore_set *s);
+
+bool ignore_is_ignored(const struct ignore_set *set, const char *fs_path,
+                       const char *name, bool is_dir);
+
+#endif
+
+==============================================================================
+FILE: src/ignore.c
+SOURCE: /opt/code/C/fnd/src/ignore.c
+==============================================================================
+#include "ignore.h"
+#include "util.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <strings.h>
+
+struct rule_vec {
+    struct ignore_rule *rules;
+    size_t n;
+    size_t cap;
+};
+
+static void rule_vec_push(struct rule_vec *v, struct ignore_rule r) {
+    if (v->n == v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 8;
+        v->rules = xrealloc(v->rules, v->cap * sizeof(*v->rules));
+    }
+    v->rules[v->n++] = r;
+}
+
+static void rule_vec_free(struct rule_vec *v) {
+    for (size_t i = 0; i < v->n; i++)
+        glob_free(&v->rules[i].glob);
+    free(v->rules);
+    memset(v, 0, sizeof(*v));
+}
+
+static char *read_all_fd(int fd, size_t *out_len) {
+    size_t cap = 4096;
+    size_t len = 0;
+    char *buf = xmalloc(cap + 1);
+    for (;;) {
+        if (len + 4096 + 1 > cap) {
+            cap *= 2;
+            buf = xrealloc(buf, cap + 1);
+        }
+        ssize_t n = read(fd, buf + len, cap - len);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            free(buf);
+            return NULL;
+        }
+        if (n == 0)
+            break;
+        len += (size_t)n;
+    }
+    buf[len] = '\0';
+    *out_len = len;
+    return buf;
+}
+
+static void add_pattern(struct rule_vec *v, const char *raw, size_t rawlen,
+                        bool is_git) {
+    /* Work on a mutable copy. */
+    char *line = xstrndup(raw, rawlen);
+    size_t len = strlen(line);
+
+    /* Strip trailing CR. */
+    if (len > 0 && line[len - 1] == '\r')
+        line[--len] = '\0';
+
+    /* Trim unescaped trailing spaces. */
+    while (len > 0 && line[len - 1] == ' ') {
+        size_t bs = 0;
+        size_t j = len - 1;
+        while (j > 0 && line[j - 1] == '\\') {
+            bs++;
+            j--;
+        }
+        if (bs % 2 == 1)
+            break;
+        line[--len] = '\0';
+    }
+
+    if (len == 0 || line[0] == '#') {
+        free(line);
+        return;
+    }
+
+    bool negated = false;
+    char *p = line;
+    if (*p == '!') {
+        negated = true;
+        p++;
+    } else if (*p == '\\' && (p[1] == '#' || p[1] == '!')) {
+        p++;
+    }
+    if (!*p) {
+        free(line);
+        return;
+    }
+
+    bool dir_only = false;
+    size_t plen = strlen(p);
+    if (plen > 0 && p[plen - 1] == '/') {
+        dir_only = true;
+        p[--plen] = '\0';
+    }
+    if (plen == 0) {
+        free(line);
+        return;
+    }
+
+    bool anchored = false;
+    if (*p == '/') {
+        anchored = true;
+        p++;
+        plen--;
+    }
+    if (plen == 0) {
+        free(line);
+        return;
+    }
+
+    bool has_slash = strchr(p, '/') != NULL;
+    bool match_path = anchored || has_slash;
+
+    struct ignore_rule r;
+    memset(&r, 0, sizeof(r));
+    r.negated = negated;
+    r.dir_only = dir_only;
+    r.match_path = match_path;
+    r.is_git = is_git;
+    r.is_global = false;
+    glob_init(&r.glob, p, false, match_path);
+    rule_vec_push(v, r);
+    free(line);
+}
+
+static void parse_ignore_buffer(struct rule_vec *v, const char *buf, size_t len,
+                                bool is_git) {
+    size_t pos = 0;
+    while (pos < len) {
+        size_t start = pos;
+        while (pos < len && buf[pos] != '\n')
+            pos++;
+        add_pattern(v, buf + start, pos - start, is_git);
+        if (pos < len && buf[pos] == '\n')
+            pos++;
+    }
+}
+
+static void load_file_path(struct rule_vec *v, const char *path, bool is_git) {
+    if (!path || !*path)
+        return;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    size_t len = 0;
+    char *buf = read_all_fd(fd, &len);
+    close(fd);
+    if (!buf)
+        return;
+    parse_ignore_buffer(v, buf, len, is_git);
+    free(buf);
+}
+
+static void load_file_abs(struct rule_vec *v, const char *base, const char *name,
+                          bool is_git) {
+    char *path = path_join(base, name);
+    load_file_path(v, path, is_git);
+    free(path);
+}
+
+static char *expand_tilde(const char *p) {
+    if (!p || p[0] != '~')
+        return p ? xstrdup(p) : NULL;
+    const char *home = getenv("HOME");
+    if (!home)
+        return xstrdup(p);
+    if (p[1] == '\0')
+        return xstrdup(home);
+    if (p[1] == '/') {
+        char *out = xmalloc(strlen(home) + strlen(p + 1) + 1);
+        sprintf(out, "%s%s", home, p + 1);
+        return out;
+    }
+    return xstrdup(p);
+}
+
+static char *trim_inplace(char *s) {
+    while (*s == ' ' || *s == '\t')
+        s++;
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' ||
+                     s[n - 1] == '\r' || s[n - 1] == '\n'))
+        s[--n] = '\0';
+    return s;
+}
+
+/* Parse a simple git config file for core.excludesFile. */
+static void parse_git_config_file(const char *path, char **out_path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    size_t len = 0;
+    char *buf = read_all_fd(fd, &len);
+    close(fd);
+    if (!buf)
+        return;
+    bool in_core = false;
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        char *t = trim_inplace(line);
+        if (!*t || *t == '#' || *t == ';')
+            continue;
+        if (*t == '[') {
+            char *end = strchr(t, ']');
+            if (end)
+                *end = '\0';
+            char *sec = trim_inplace(t + 1);
+            in_core = (strcasecmp(sec, "core") == 0);
+            continue;
+        }
+        if (!in_core)
+            continue;
+        char *eq = strchr(t, '=');
+        if (!eq)
+            continue;
+        *eq = '\0';
+        char *key = trim_inplace(t);
+        char *val = trim_inplace(eq + 1);
+        if (strcasecmp(key, "excludesFile") != 0)
+            continue;
+        size_t vl = strlen(val);
+        if (vl >= 2 && ((val[0] == '"' && val[vl - 1] == '"') ||
+                        (val[0] == '\'' && val[vl - 1] == '\''))) {
+            val[vl - 1] = '\0';
+            val++;
+        }
+        free(*out_path);
+        *out_path = expand_tilde(val);
+    }
+    free(buf);
+}
+
+static char *find_global_git_ignore(void) {
+    char *configured = NULL;
+    const char *gitcfg = getenv("GIT_CONFIG_GLOBAL");
+    if (gitcfg && *gitcfg) {
+        parse_git_config_file(gitcfg, &configured);
+    } else {
+        const char *home = getenv("HOME");
+        const char *xdg = getenv("XDG_CONFIG_HOME");
+        if (xdg && *xdg) {
+            char *p = path_join(xdg, "git/config");
+            parse_git_config_file(p, &configured);
+            free(p);
+        }
+        if (home && *home) {
+            char *p = path_join(home, ".gitconfig");
+            parse_git_config_file(p, &configured);
+            free(p);
+        }
+    }
+    if (configured)
+        return configured;
+    const char *home = getenv("HOME");
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && *xdg)
+        return path_join(xdg, "git/ignore");
+    if (home && *home)
+        return path_join(home, ".config/git/ignore");
+    return NULL;
+}
+
+static struct ignore_set *set_new(struct ignore_set *parent, const char *base,
+                                  struct rule_vec *v) {
+    struct ignore_set *s = xcalloc(1, sizeof(*s));
+    s->parent = parent; /* takes ownership of one reference */
+    atomic_init(&s->refcount, 1);
+    s->base = xstrdup(base);
+    s->rules = v->rules;
+    s->nrules = v->n;
+    v->rules = NULL;
+    v->n = v->cap = 0;
+    return s;
+}
+
+struct ignore_set *ignore_set_ref(struct ignore_set *s) {
+    if (s)
+        atomic_fetch_add_explicit(&s->refcount, 1, memory_order_relaxed);
+    return s;
+}
+
+void ignore_set_unref(struct ignore_set *s) {
+    while (s) {
+        int old = atomic_fetch_sub_explicit(&s->refcount, 1, memory_order_acq_rel);
+        if (old > 1)
+            break;
+        struct ignore_set *parent = s->parent;
+        for (size_t i = 0; i < s->nrules; i++)
+            glob_free(&s->rules[i].glob);
+        free(s->rules);
+        free(s->base);
+        free(s);
+        s = parent;
+    }
+}
+
+static bool path_has_dotgit(const char *base) {
+    char *p = path_join(base, ".git");
+    struct stat st;
+    bool ok = lstat(p, &st) == 0;
+    free(p);
+    return ok;
+}
+
+/* Is `base` inside (or equal to) a git repository? Walk upwards. */
+static bool detect_git_ancestors(const char *base, char ***ancestors_out,
+                                 size_t *nanc_out) {
+    /* Collect ancestor paths from base's parent up to "/". */
+    size_t cap = 16, n = 0;
+    char **anc = xmalloc(cap * sizeof(char *));
+    char *cur = xstrdup(base);
+    bool in_git = path_has_dotgit(cur);
+    for (;;) {
+        size_t l = strlen(cur);
+        if (l <= 1)
+            break;
+        char *slash = strrchr(cur, '/');
+        if (!slash)
+            break;
+        if (slash == cur)
+            cur[1] = '\0';
+        else
+            *slash = '\0';
+        if (n == cap) {
+            cap *= 2;
+            anc = xrealloc(anc, cap * sizeof(char *));
+        }
+        anc[n++] = xstrdup(cur);
+        if (path_has_dotgit(cur))
+            in_git = true;
+    }
+    free(cur);
+    *ancestors_out = anc;
+    *nanc_out = n; /* deepest first */
+    return in_git;
+}
+
+struct ignore_set *ignore_set_prepare_root(const char *root_abs,
+                                           const struct ignore_config *cfg,
+                                           bool *in_git_repo) {
+    char **anc = NULL;
+    size_t nanc = 0;
+    bool in_git = detect_git_ancestors(root_abs, &anc, &nanc);
+    *in_git_repo = in_git;
+
+    /* Lowest precedence: global git ignore + custom --ignore-file entries.
+       They are applied relative to the search root. */
+    struct ignore_set *chain = NULL;
+    struct rule_vec low = {0};
+    if (cfg->global_ignore && (!cfg->require_git || in_git)) {
+        char *global = find_global_git_ignore();
+        if (global) {
+            size_t before = low.n;
+            load_file_path(&low, global, true);
+            for (size_t i = before; i < low.n; i++)
+                low.rules[i].is_global = true;
+            free(global);
+        }
+    }
+    for (size_t i = 0; i < cfg->n_ignore_files; i++) {
+        char *p = expand_tilde(cfg->ignore_files[i]);
+        if (p) {
+            load_file_path(&low, p, false);
+            free(p);
+        }
+    }
+    if (low.n > 0)
+        chain = set_new(NULL, root_abs, &low);
+    else
+        rule_vec_free(&low);
+
+    if (cfg->ignore_parent) {
+        /* anc[] is deepest-first. Build chain from shallowest to deepest. */
+        bool repo_found = false;
+        for (size_t idx = nanc; idx > 0; idx--) {
+            const char *base = anc[idx - 1];
+            bool has_dotgit = path_has_dotgit(base);
+            if (has_dotgit)
+                repo_found = true;
+            struct rule_vec v = {0};
+            if (!cfg->require_git || repo_found) {
+                /* .git/info/exclude if this directory is a repo root */
+                load_file_abs(&v, base, ".git/info/exclude", true);
+                load_file_abs(&v, base, ".gitignore", true);
+            }
+            load_file_abs(&v, base, ".ignore", false);
+            load_file_abs(&v, base, ".fdignore", false);
+            bool boundary = cfg->require_git && has_dotgit;
+            if (v.n > 0 || boundary) {
+                struct ignore_set *s = set_new(chain, base, &v);
+                s->repo_boundary = boundary;
+                chain = s;
+            } else {
+                rule_vec_free(&v);
+            }
+        }
+    }
+    for (size_t i = 0; i < nanc; i++)
+        free(anc[i]);
+    free(anc);
+    return chain;
+}
+
+struct ignore_set *ignore_set_enter_mask(struct ignore_set *parent,
+                                         const char *dir_abs, int dirfd,
+                                         bool *in_git_repo,
+                                         const struct ignore_config *cfg,
+                                         unsigned present_mask) {
+    int fd_gitignore = (present_mask & IGN_PRESENT_GITIGNORE)
+        ? openat(dirfd, ".gitignore", O_RDONLY | O_CLOEXEC) : -1;
+    int fd_ignore = (present_mask & IGN_PRESENT_IGNORE)
+        ? openat(dirfd, ".ignore", O_RDONLY | O_CLOEXEC) : -1;
+    int fd_fdignore = (present_mask & IGN_PRESENT_FDIGNORE)
+        ? openat(dirfd, ".fdignore", O_RDONLY | O_CLOEXEC) : -1;
+
+    bool has_git_dir = false;
+    /* Check for .git when it could matter. A complete directory scan that did
+       not contain .git can skip the fstatat entirely. */
+    bool probe_git = false;
+    if (present_mask & IGN_PRESENT_GIT) {
+        if (present_mask != IGN_PRESENT_ALL || parent == NULL ||
+            fd_gitignore >= 0 || fd_ignore >= 0 || fd_fdignore >= 0 ||
+            (cfg->require_git && *in_git_repo))
+            probe_git = true;
+    }
+    if (probe_git) {
+        struct stat st;
+        if (fstatat(dirfd, ".git", &st, AT_SYMLINK_NOFOLLOW) == 0)
+            has_git_dir = true;
+    }
+    if (has_git_dir)
+        *in_git_repo = true;
+
+    struct rule_vec v = {0};
+    bool allow_git = !cfg->require_git || *in_git_repo;
+
+    if (has_git_dir) {
+        int fd = openat(dirfd, ".git/info/exclude", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            size_t len = 0;
+            char *buf = read_all_fd(fd, &len);
+            close(fd);
+            if (buf) {
+                parse_ignore_buffer(&v, buf, len, true);
+                free(buf);
+            }
+        }
+    }
+    if (allow_git && fd_gitignore >= 0) {
+        size_t len = 0;
+        char *buf = read_all_fd(fd_gitignore, &len);
+        if (buf) {
+            parse_ignore_buffer(&v, buf, len, true);
+            free(buf);
+        }
+    }
+    if (fd_ignore >= 0) {
+        size_t len = 0;
+        char *buf = read_all_fd(fd_ignore, &len);
+        if (buf) {
+            parse_ignore_buffer(&v, buf, len, false);
+            free(buf);
+        }
+    }
+    if (fd_fdignore >= 0) {
+        size_t len = 0;
+        char *buf = read_all_fd(fd_fdignore, &len);
+        if (buf) {
+            parse_ignore_buffer(&v, buf, len, false);
+            free(buf);
+        }
+    }
+    if (fd_gitignore >= 0)
+        close(fd_gitignore);
+    if (fd_ignore >= 0)
+        close(fd_ignore);
+    if (fd_fdignore >= 0)
+        close(fd_fdignore);
+
+    bool boundary = cfg->require_git && has_git_dir;
+    if (v.n == 0 && !boundary) {
+        rule_vec_free(&v);
+        return ignore_set_ref(parent);
+    }
+    struct ignore_set *ns = set_new(ignore_set_ref(parent), dir_abs, &v);
+    ns->repo_boundary = boundary;
+    return ns;
+}
+
+struct ignore_set *ignore_set_enter(struct ignore_set *parent,
+                                    const char *dir_abs, int dirfd,
+                                    bool *in_git_repo,
+                                    const struct ignore_config *cfg) {
+    return ignore_set_enter_mask(parent, dir_abs, dirfd, in_git_repo, cfg,
+                                 IGN_PRESENT_ALL);
+}
+
+bool ignore_is_ignored(const struct ignore_set *set, const char *fs_path,
+                       const char *name, bool is_dir) {
+    if (!set)
+        return false;
+    size_t flen = strlen(fs_path);
+    bool skip_outer_git = false;
+    for (const struct ignore_set *s = set; s; s = s->parent) {
+        const char *rel = NULL;
+        size_t blen = strlen(s->base);
+        if (blen == 1 && s->base[0] == '/') {
+            rel = (fs_path[0] == '/') ? fs_path + 1 : fs_path;
+        } else if (flen > blen && strncmp(fs_path, s->base, blen) == 0 &&
+                   fs_path[blen] == '/') {
+            rel = fs_path + blen + 1;
+        } else if (flen == blen && strncmp(fs_path, s->base, blen) == 0) {
+            rel = "";
+        } else {
+            continue;
+        }
+        size_t rlen = strlen(rel);
+        for (size_t i = s->nrules; i > 0; i--) {
+            const struct ignore_rule *r = &s->rules[i - 1];
+            if (skip_outer_git && r->is_git && !r->is_global)
+                continue;
+            if (r->dir_only && !is_dir)
+                continue;
+            if (r->match_path) {
+                if (glob_match_n(&r->glob, rel, rlen))
+                    return !r->negated;
+            } else {
+                if (glob_match(&r->glob, name))
+                    return !r->negated;
+            }
+        }
+        if (s->repo_boundary)
+            skip_outer_git = true;
+    }
+    return false;
+}
+
+==============================================================================
+FILE: src/queue.h
+SOURCE: /opt/code/C/fnd/src/queue.h
+==============================================================================
+#ifndef FND_QUEUE_H
+#define FND_QUEUE_H
+
+#include "fnd.h"
+#include <stdatomic.h>
+
+struct id_node;
+
+struct work_item {
+    char *fs_path;
+    char *disp_path;
+    uint32_t depth;
+    bool is_root;
+    bool ignore_loaded;
+    int root_idx;
+    int64_t start_off;
+    struct ignore_set *ignore;
+    bool in_git_repo;
+    struct id_node *chain;
+    int dirfd;
+    uint64_t root_dev;
+    bool root_dev_set;
+    uint32_t shard_count;
+    bool shard_fixed;
+    /* Optional pre-parsed batch of entries (large directoriy pipeline). */
+    void *batch_dents;
+    char *batch_names;
+    size_t batch_count;
+};
+
+struct ws_deque {
+    _Atomic size_t top;
+    _Atomic size_t bottom;
+    _Atomic(struct work_item *) *buf;
+    size_t cap;
+    size_t mask;
+};
+
+void ws_init(struct ws_deque *q, size_t cap);
+void ws_destroy(struct ws_deque *q);
+bool ws_push(struct ws_deque *q, struct work_item *it);
+bool ws_pop(struct ws_deque *q, struct work_item **out);
+size_t ws_steal_batch(struct ws_deque *victim, struct work_item **out, size_t max);
+
+#endif
+
+==============================================================================
+FILE: src/queue.c
+SOURCE: /opt/code/C/fnd/src/queue.c
+==============================================================================
+#include "queue.h"
+#include "util.h"
+#include <string.h>
+#include <stdlib.h>
+
+void ws_init(struct ws_deque *q, size_t cap) {
+    size_t n = 1;
+    while (n < cap)
+        n <<= 1;
+    q->cap = n;
+    q->mask = n - 1;
+    atomic_init(&q->top, 0);
+    atomic_init(&q->bottom, 0);
+    q->buf = NULL;
+}
+
+void ws_destroy(struct ws_deque *q) {
+    free(q->buf);
+    q->buf = NULL;
+}
+
+static void ws_alloc_buf(struct ws_deque *q) {
+    q->buf = xmalloc(q->cap * sizeof(*q->buf));
+    for (size_t i = 0; i < q->cap; i++)
+        atomic_init(&q->buf[i], NULL);
+}
+
+bool ws_push(struct ws_deque *q, struct work_item *it) {
+    size_t b = atomic_load_explicit(&q->bottom, memory_order_relaxed);
+    size_t t = atomic_load_explicit(&q->top, memory_order_acquire);
+    if (b - t >= q->cap)
+        return false;
+    if (!q->buf)
+        ws_alloc_buf(q);
+    atomic_store_explicit(&q->buf[b & q->mask], it, memory_order_relaxed);
+    atomic_store_explicit(&q->bottom, b + 1, memory_order_release);
+    return true;
+}
+
+bool ws_pop(struct ws_deque *q, struct work_item **out) {
+    size_t b = atomic_load_explicit(&q->bottom, memory_order_relaxed);
+    size_t t = atomic_load_explicit(&q->top, memory_order_acquire);
+    if (b <= t)
+        return false;
+    b--;
+    atomic_store_explicit(&q->bottom, b, memory_order_relaxed);
+    atomic_thread_fence(memory_order_seq_cst);
+    t = atomic_load_explicit(&q->top, memory_order_relaxed);
+    if (t <= b) {
+        *out = atomic_load_explicit(&q->buf[b & q->mask], memory_order_relaxed);
+        if (t == b) {
+            size_t expected = t;
+            if (!atomic_compare_exchange_strong_explicit(
+                    &q->top, &expected, t + 1,
+                    memory_order_seq_cst, memory_order_relaxed)) {
+                atomic_store_explicit(&q->bottom, b + 1, memory_order_relaxed);
+                return false;
+            }
+            atomic_store_explicit(&q->bottom, b + 1, memory_order_relaxed);
+        }
+        return true;
+    }
+    atomic_store_explicit(&q->bottom, b + 1, memory_order_relaxed);
+    return false;
+}
+
+size_t ws_steal_batch(struct ws_deque *victim, struct work_item **out, size_t max) {
+    /* Steal one item at a time. A batch read-before-CAS can duplicate slots
+       because the owner may concurrently pop intermediate bottom slots without
+       touching top; a single top-slot claim plus CAS only conflicts with the
+       owner's last-element CAS and is race-free. Work items are directory/shard
+       tasks (not per-file), so the extra CAS per stolen task is negligible. */
+    size_t got = 0;
+    while (got < max) {
+        size_t t = atomic_load_explicit(&victim->top, memory_order_acquire);
+        atomic_thread_fence(memory_order_seq_cst);
+        size_t b = atomic_load_explicit(&victim->bottom, memory_order_acquire);
+        if (t >= b)
+            break;
+        struct work_item *it = atomic_load_explicit(&victim->buf[t & victim->mask],
+                                                    memory_order_relaxed);
+        size_t expected = t;
+        if (!atomic_compare_exchange_strong_explicit(
+                &victim->top, &expected, t + 1,
+                memory_order_seq_cst, memory_order_relaxed))
+            break;
+        out[got++] = it;
+    }
+    return got;
+}
+
+==============================================================================
+FILE: src/output.h
+SOURCE: /opt/code/C/fnd/src/output.h
+==============================================================================
+#ifndef FND_OUTPUT_H
+#define FND_OUTPUT_H
+
+#include "fnd.h"
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+#define FND_COLOR_SLOTS 13
+
+struct output_state {
+    int fd;
+    pthread_mutex_t lock;
+    bool color;
+    bool print0;
+    _Atomic bool pipe_error;
+    _Atomic bool *stop_flag;
+    char *styles[FND_COLOR_SLOTS];
+};
+
+struct out_buf {
+    char *data;
+    size_t len;
+    size_t cap;
+};
+
+void output_init(struct output_state *st, const struct options *opt);
+void output_destroy(struct output_state *st);
+
+void out_buf_init(struct out_buf *b);
+void out_buf_free(struct out_buf *b);
+void out_buf_flush(struct out_buf *b, struct output_state *st);
+void out_emit(struct out_buf *b, struct output_state *st,
+              const char *path, size_t len, unsigned kind, uint32_t mode);
+void out_emit_ex(struct out_buf *b, struct output_state *st,
+                 const char *path, size_t len, unsigned kind, uint32_t mode,
+                 bool trailing_slash);
+void out_emit_raw(struct out_buf *b, struct output_state *st,
+                  const char *data, size_t len);
+
+#endif
+
+==============================================================================
+FILE: src/output.c
+SOURCE: /opt/code/C/fnd/src/output.c
+==============================================================================
+#include "output.h"
+#include "util.h"
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/stat.h>
+
+#define OUT_BUF_CAP (256 * 1024)
+
+enum color_slot {
+    CS_FI = 0, CS_DI, CS_LN, CS_PI, CS_SO, CS_BD, CS_CD,
+    CS_EX, CS_SU, CS_SG, CS_OW, CS_TW, CS_ST
+};
+
+static const char *default_style(enum color_slot slot) {
+    switch (slot) {
+    case CS_FI: return "";
+    case CS_DI: return "01;34";
+    case CS_LN: return "01;36";
+    case CS_PI: return "40;33";
+    case CS_SO: return "01;35";
+    case CS_BD: return "40;33;01";
+    case CS_CD: return "40;33;01";
+    case CS_EX: return "01;32";
+    case CS_SU: return "37;41";
+    case CS_SG: return "30;43";
+    case CS_OW: return "34;42";
+    case CS_TW: return "30;42";
+    case CS_ST: return "37;44";
+    }
+    return "";
+}
+
+/* Normalize an LS_COLORS SGR value the way fd/lscolors emits it:
+   bold/attribute flags, then background, then foreground, then others. */
+static char *normalize_sgr(const char *val) {
+    if (!val || !*val)
+        return xstrdup("");
+    char *copy = xstrdup(val);
+    char *flags[16], *bg[8], *fg[8], *rest[16];
+    size_t nf = 0, nb = 0, nfg = 0, nr = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, ";", &save); tok;
+         tok = strtok_r(NULL, ";", &save)) {
+        char *end = NULL;
+        long v = strtol(tok, &end, 10);
+        if (end == tok || *end) {
+            if (nr < 16) rest[nr++] = tok;
+            continue;
+        }
+        char num[32];
+        snprintf(num, sizeof(num), "%ld", v);
+        memcpy(tok, num, strlen(num) + 1);
+        if (v == 0) {
+            continue;
+        } else if (v == 1 || v == 2 || v == 3 || v == 4 || v == 5 ||
+                   v == 7 || v == 8 || v == 9) {
+            if (nf < 16) flags[nf++] = tok;
+        } else if ((v >= 40 && v <= 47) || (v >= 100 && v <= 107)) {
+            if (nb < 8) bg[nb++] = tok;
+        } else if ((v >= 30 && v <= 37) || (v >= 90 && v <= 97)) {
+            if (nfg < 8) fg[nfg++] = tok;
+        } else if (nr < 16) {
+            rest[nr++] = tok;
+        }
+    }
+    size_t total = 1;
+    for (size_t i = 0; i < nf; i++) total += strlen(flags[i]) + 1;
+    for (size_t i = 0; i < nb; i++) total += strlen(bg[i]) + 1;
+    for (size_t i = 0; i < nfg; i++) total += strlen(fg[i]) + 1;
+    for (size_t i = 0; i < nr; i++) total += strlen(rest[i]) + 1;
+    char *out = xmalloc(total + 1);
+    size_t pos = 0;
+    #define APPEND_TOK(arr, n) do { \
+        for (size_t _i = 0; _i < (n); _i++) { \
+            if (pos) out[pos++] = ';'; \
+            size_t _l = strlen((arr)[_i]); \
+            memcpy(out + pos, (arr)[_i], _l); \
+            pos += _l; \
+        } \
+    } while (0)
+    APPEND_TOK(flags, nf);
+    APPEND_TOK(bg, nb);
+    APPEND_TOK(fg, nfg);
+    APPEND_TOK(rest, nr);
+    #undef APPEND_TOK
+    out[pos] = '\0';
+    free(copy);
+    return out;
+}
+
+static int slot_for_key(const char *k) {
+    if (strcmp(k, "fi") == 0) return CS_FI;
+    if (strcmp(k, "di") == 0) return CS_DI;
+    if (strcmp(k, "ln") == 0) return CS_LN;
+    if (strcmp(k, "pi") == 0) return CS_PI;
+    if (strcmp(k, "so") == 0) return CS_SO;
+    if (strcmp(k, "bd") == 0) return CS_BD;
+    if (strcmp(k, "cd") == 0) return CS_CD;
+    if (strcmp(k, "ex") == 0) return CS_EX;
+    if (strcmp(k, "su") == 0) return CS_SU;
+    if (strcmp(k, "sg") == 0) return CS_SG;
+    if (strcmp(k, "ow") == 0) return CS_OW;
+    if (strcmp(k, "tw") == 0) return CS_TW;
+    if (strcmp(k, "st") == 0) return CS_ST;
+    return -1;
+}
+
+static void init_styles(struct output_state *st) {
+    for (int i = 0; i < FND_COLOR_SLOTS; i++)
+        st->styles[i] = normalize_sgr(default_style((enum color_slot)i));
+    const char *env = getenv("LS_COLORS");
+    if (!env || !*env)
+        return;
+    char *copy = xstrdup(env);
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, ":", &save); tok;
+         tok = strtok_r(NULL, ":", &save)) {
+        char *eq = strchr(tok, '=');
+        if (!eq)
+            continue;
+        *eq = '\0';
+        int slot = slot_for_key(tok);
+        if (slot < 0)
+            continue;
+        free(st->styles[slot]);
+        st->styles[slot] = normalize_sgr(eq + 1);
+    }
+    free(copy);
+}
+
+void output_init(struct output_state *st, const struct options *opt) {
+    memset(st, 0, sizeof(*st));
+    st->fd = STDOUT_FILENO;
+    pthread_mutex_init(&st->lock, NULL);
+    atomic_init(&st->pipe_error, false);
+    st->stop_flag = NULL;
+    st->print0 = opt->print0;
+    if (opt->color_mode == 1)
+        st->color = true;
+    else if (opt->color_mode == 2)
+        st->color = false;
+    else
+        st->color = isatty(STDOUT_FILENO) && !opt->print0;
+    if (st->color)
+        init_styles(st);
+}
+
+void output_destroy(struct output_state *st) {
+    for (int i = 0; i < FND_COLOR_SLOTS; i++)
+        free(st->styles[i]);
+    pthread_mutex_destroy(&st->lock);
+}
+
+void out_buf_init(struct out_buf *b) {
+    b->cap = 0;
+    b->len = 0;
+    b->data = NULL;
+}
+
+void out_buf_free(struct out_buf *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = b->cap = 0;
+}
+
+static void write_all(int fd, const char *p, size_t n,
+                      struct output_state *st) {
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EPIPE) {
+                atomic_store_explicit(&st->pipe_error, true,
+                                      memory_order_relaxed);
+                if (st->stop_flag)
+                    atomic_store_explicit(st->stop_flag, true,
+                                          memory_order_relaxed);
+            }
+            return;
+        }
+        p += w;
+        n -= (size_t)w;
+    }
+}
+
+void out_buf_flush(struct out_buf *b, struct output_state *st) {
+    if (b->len == 0)
+        return;
+    pthread_mutex_lock(&st->lock);
+    write_all(st->fd, b->data, b->len, st);
+    pthread_mutex_unlock(&st->lock);
+    b->len = 0;
+}
+
+static void append_bytes(struct out_buf *b, struct output_state *st,
+                         const char *p, size_t n) {
+    if (!b->data) {
+        b->cap = OUT_BUF_CAP;
+        b->data = xmalloc(b->cap);
+    }
+    while (n > 0) {
+        size_t avail = b->cap - b->len;
+        if (avail == 0) {
+            out_buf_flush(b, st);
+            avail = b->cap;
+        }
+        size_t take = n < avail ? n : avail;
+        memcpy(b->data + b->len, p, take);
+        b->len += take;
+        p += take;
+        n -= take;
+    }
+}
+
+void out_emit_raw(struct out_buf *b, struct output_state *st,
+                  const char *data, size_t len) {
+    append_bytes(b, st, data, len);
+}
+
+void out_emit(struct out_buf *b, struct output_state *st,
+              const char *path, size_t len, unsigned kind, uint32_t mode) {
+    out_emit_ex(b, st, path, len, kind, mode, false);
+}
+
+static const char *style_code(const struct output_state *st, unsigned kind,
+                              uint32_t mode) {
+    int slot = CS_FI;
+    if (kind == KIND_DIR) {
+        bool ow = (mode & 0002) != 0;
+        bool sticky = (mode & 01000) != 0;
+        if (sticky && ow)
+            slot = CS_TW;
+        else if (ow)
+            slot = CS_OW;
+        else if (sticky)
+            slot = CS_ST;
+        else
+            slot = CS_DI;
+    } else if (kind == KIND_FILE) {
+        if (mode & 04000)
+            slot = CS_SU;
+        else if (mode & 02000)
+            slot = CS_SG;
+        else if (mode & 0111)
+            slot = CS_EX;
+        else
+            slot = CS_FI;
+    } else if (kind == KIND_SYMLINK) {
+        slot = CS_LN;
+    } else if (kind == KIND_SOCKET) {
+        slot = CS_SO;
+    } else if (kind == KIND_PIPE) {
+        slot = CS_PI;
+    } else if (kind == KIND_BLOCK) {
+        slot = CS_BD;
+    } else if (kind == KIND_CHAR) {
+        slot = CS_CD;
+    } else {
+        slot = CS_FI;
+    }
+    const char *code = st->styles[slot];
+    return (code && *code) ? code : NULL;
+}
+
+static void append_sgr(struct out_buf *b, struct output_state *st,
+                       const char *code) {
+    append_bytes(b, st, "\x1b[", 2);
+    append_bytes(b, st, code, strlen(code));
+    append_bytes(b, st, "m", 1);
+}
+
+static void append_styled(struct out_buf *b, struct output_state *st,
+                          const char *code, const char *p, size_t n) {
+    if (!code) {
+        append_bytes(b, st, p, n);
+        return;
+    }
+    append_sgr(b, st, code);
+    append_bytes(b, st, p, n);
+    append_bytes(b, st, "\x1b[0m", 4);
+}
+
+void out_emit_ex(struct out_buf *b, struct output_state *st,
+                 const char *path, size_t len, unsigned kind, uint32_t mode,
+                 bool trailing_slash) {
+    if (st->color) {
+        const char *slash = NULL;
+        for (size_t i = len; i > 0; i--) {
+            if (path[i - 1] == '/') {
+                slash = path + i - 1;
+                break;
+            }
+        }
+        size_t prefix_len = slash ? (size_t)(slash - path + 1) : 0;
+        const char *di = st->styles[CS_DI];
+        if (prefix_len > 0)
+            append_styled(b, st, (di && *di) ? di : NULL, path, prefix_len);
+        const char *base = path + prefix_len;
+        size_t base_len = len - prefix_len;
+        const char *code = style_code(st, kind, mode);
+        append_styled(b, st, code, base, base_len);
+        if (trailing_slash)
+            append_styled(b, st, (di && *di) ? di : NULL, "/", 1);
+    } else {
+        append_bytes(b, st, path, len);
+        if (trailing_slash)
+            append_bytes(b, st, "/", 1);
+    }
+    char term = st->print0 ? '\0' : '\n';
+    append_bytes(b, st, &term, 1);
+}
+
+==============================================================================
+FILE: src/uring.h
+SOURCE: /opt/code/C/fnd/src/uring.h
+==============================================================================
+#ifndef FND_URING_H
+#define FND_URING_H
+
+#include "fnd.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <liburing.h>
+
+struct uring_global {
+    atomic_bool available;
+    atomic_bool statx_ok;
+    atomic_bool disabled;
+    atomic_int probe_state;
+    unsigned depth;
+};
+
+struct uring_worker {
+    struct io_uring ring;
+    bool inited;
+    bool usable;
+    bool init_attempted;
+};
+
+void uring_global_init(struct uring_global *g);
+bool uring_worker_init(struct uring_worker *w, struct uring_global *g);
+void uring_worker_exit(struct uring_worker *w);
+
+/* Returns 0 if all requests were processed (errs filled), -1 => caller must
+   run the synchronous fallback for the whole batch. */
+int uring_batch_statx(struct uring_worker *w, struct uring_global *g,
+                      int dirfd, const char **names, size_t n, int flags,
+                      struct statx *out, int *errs, struct worker_stats *stats);
+
+#endif
+
+==============================================================================
+FILE: src/uring.c
+SOURCE: /opt/code/C/fnd/src/uring.c
+==============================================================================
+#include "uring.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sched.h>
+
+#define DEFAULT_URING_DEPTH 64
+
+static unsigned parse_depth(void) {
+    const char *env = getenv("FND_URING_DEPTH");
+    if (env && *env) {
+        char *end = NULL;
+        unsigned long v = strtoul(env, &end, 10);
+        if (end != env && *end == '\0' && v >= 4 && v <= 4096)
+            return (unsigned)v;
+    }
+    return DEFAULT_URING_DEPTH;
+}
+
+void uring_global_init(struct uring_global *g) {
+    memset(g, 0, sizeof(*g));
+    atomic_init(&g->available, false);
+    atomic_init(&g->statx_ok, false);
+    atomic_init(&g->disabled, false);
+    atomic_init(&g->probe_state, 0);
+    g->depth = parse_depth();
+    const char *env = getenv("FND_NO_URING");
+    if (env && env[0] == '1' && env[1] == '\0')
+        atomic_store(&g->disabled, true);
+}
+
+/* Probe io_uring only when statx batching is actually first needed. */
+static void uring_ensure_probed(struct uring_global *g) {
+    if (atomic_load_explicit(&g->disabled, memory_order_relaxed))
+        return;
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &g->probe_state, &expected, 1,
+            memory_order_acq_rel, memory_order_acquire)) {
+        struct io_uring ring;
+        int ret = io_uring_queue_init(g->depth, &ring, 0);
+        if (ret == 0) {
+            atomic_store(&g->available, true);
+            struct statx stx;
+            struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+            if (sqe) {
+                io_uring_prep_statx(sqe, AT_FDCWD, ".",
+                                    AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT,
+                                    STATX_BASIC_STATS, &stx);
+                io_uring_sqe_set_data(sqe, (void *)(uintptr_t)1);
+                int sub;
+                do {
+                    sub = io_uring_submit(&ring);
+                } while (sub == -EINTR);
+                if (sub > 0) {
+                    struct io_uring_cqe *cqe = NULL;
+                    int wr;
+                    do {
+                        wr = io_uring_wait_cqe(&ring, &cqe);
+                    } while (wr == -EINTR);
+                    if (wr == 0 && cqe) {
+                        if (cqe->res >= 0)
+                            atomic_store(&g->statx_ok, true);
+                        io_uring_cqe_seen(&ring, cqe);
+                    }
+                }
+            }
+            io_uring_queue_exit(&ring);
+        }
+        atomic_store_explicit(&g->probe_state, 2, memory_order_release);
+        return;
+    }
+    while (atomic_load_explicit(&g->probe_state, memory_order_acquire) != 2)
+        sched_yield();
+}
+
+bool uring_worker_init(struct uring_worker *w, struct uring_global *g) {
+    if (w->inited)
+        return w->usable;
+    if (w->init_attempted)
+        return false;
+    w->init_attempted = true;
+    if (atomic_load(&g->disabled))
+        return false;
+    uring_ensure_probed(g);
+    if (!atomic_load(&g->statx_ok))
+        return false;
+    int ret = io_uring_queue_init(g->depth, &w->ring, 0);
+    if (ret < 0)
+        return false;
+    w->inited = true;
+    w->usable = true;
+    return true;
+}
+
+void uring_worker_exit(struct uring_worker *w) {
+    if (w->inited) {
+        io_uring_queue_exit(&w->ring);
+        w->inited = false;
+        w->usable = false;
+    }
+}
+
+/* Reap exactly `count` completions, filling errs and detecting unsupported
+   statx errors. Returns false only if the CQ ring could not be reaped. */
+static bool reap_cqes(struct uring_worker *w, size_t count,
+                      int *errs, size_t n, bool *unsupported) {
+    for (size_t i = 0; i < count; i++) {
+        struct io_uring_cqe *cqe = NULL;
+        int ret;
+        do {
+            ret = io_uring_wait_cqe(&w->ring, &cqe);
+        } while (ret == -EINTR);
+        if (ret < 0 || !cqe)
+            return false;
+        uintptr_t tag = (uintptr_t)io_uring_cqe_get_data(cqe);
+        int res = cqe->res;
+        if (tag > 0) {
+            size_t idx = tag - 1;
+            if (idx < n) {
+                errs[idx] = res < 0 ? -res : 0;
+                if (res == -EINVAL || res == -EOPNOTSUPP || res == -ENOSYS ||
+                    res == -EPERM)
+                    *unsupported = true;
+            }
+        }
+        io_uring_cqe_seen(&w->ring, cqe);
+    }
+    return true;
+}
+
+int uring_batch_statx(struct uring_worker *w, struct uring_global *g,
+                      int dirfd, const char **names, size_t n, int flags,
+                      struct statx *out, int *errs, struct worker_stats *stats) {
+    if (n == 0)
+        return 0;
+    if (atomic_load(&g->disabled))
+        return -1;
+    if (!uring_worker_init(w, g)) {
+        if (!atomic_load(&g->disabled) && stats)
+            stats->uring_fallbacks++;
+        return -1;
+    }
+
+    size_t start = 0;
+    unsigned depth = g->depth;
+    if (w->ring.sq.ring_entries > 0 && w->ring.sq.ring_entries < depth)
+        depth = w->ring.sq.ring_entries;
+    if (depth == 0)
+        depth = DEFAULT_URING_DEPTH;
+
+    while (start < n) {
+        if (!atomic_load(&g->statx_ok)) {
+            uring_worker_exit(w);
+            return -1;
+        }
+        size_t chunk = n - start;
+        if (chunk > depth)
+            chunk = depth;
+
+        size_t queued = 0;
+        for (size_t i = 0; i < chunk; i++) {
+            struct io_uring_sqe *sqe = io_uring_get_sqe(&w->ring);
+            if (!sqe)
+                break;
+            size_t idx = start + i;
+            io_uring_prep_statx(sqe, dirfd, names[idx], flags,
+                                STATX_BASIC_STATS, &out[idx]);
+            io_uring_sqe_set_data(sqe, (void *)(uintptr_t)(idx + 1));
+            queued++;
+            if (stats)
+                stats->statx_uring_requests++;
+        }
+        if (queued == 0) {
+            if (stats)
+                stats->uring_fallbacks++;
+            uring_worker_exit(w);
+            atomic_store(&g->statx_ok, false);
+            return -1;
+        }
+
+        size_t submitted = 0;
+        bool submit_failed = false;
+        while (submitted < queued) {
+            int ret = io_uring_submit(&w->ring);
+            if (ret < 0) {
+                if (ret == -EINTR)
+                    continue;
+                submit_failed = true;
+                break;
+            }
+            if (ret == 0) {
+                submit_failed = true;
+                break;
+            }
+            submitted += (size_t)ret;
+        }
+        if (submit_failed || submitted < queued) {
+            /* Drain whatever the kernel accepted before tearing down the ring
+               so no request keeps writing into caller buffers. */
+            if (submitted > 0) {
+                bool dummy = false;
+                (void)reap_cqes(w, submitted, errs, n, &dummy);
+            }
+            if (stats)
+                stats->uring_fallbacks++;
+            uring_worker_exit(w);
+            atomic_store(&g->statx_ok, false);
+            return -1;
+        }
+
+        bool unsupported = false;
+        if (!reap_cqes(w, queued, errs, n, &unsupported)) {
+            if (stats)
+                stats->uring_fallbacks++;
+            uring_worker_exit(w);
+            atomic_store(&g->statx_ok, false);
+            return -1;
+        }
+        if (stats)
+            stats->statx_uring_batches++;
+        if (unsupported) {
+            if (stats)
+                stats->uring_fallbacks++;
+            uring_worker_exit(w);
+            atomic_store(&g->statx_ok, false);
+            return -1;
+        }
+        start += queued;
+    }
+    return 0;
+}
+
+==============================================================================
+FILE: src/traverse.h
+SOURCE: /opt/code/C/fnd/src/traverse.h
+==============================================================================
+#ifndef FND_TRAVERSE_H
+#define FND_TRAVERSE_H
+
+#include "fnd.h"
+
+int traverse_run(const struct options *opt);
+
+#endif
+
+==============================================================================
+FILE: src/traverse.c
+SOURCE: /opt/code/C/fnd/src/traverse.c
+==============================================================================
+#include "traverse.h"
+#include "expr.h"
+#include "ignore.h"
+#include "queue.h"
+#include "output.h"
+#include "uring.h"
+#include "fastscan.h"
+#include "util.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stddef.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <pthread.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <limits.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
+#include <pwd.h>
+#include <grp.h>
+
+#define DENT_BUF_SIZE (512 * 1024)
+#define DENT_INIT_SIZE (8 * 1024)
+#define BATCH_DENTS_MAX 4096
+#define MAX_DENTS 32768
+#define STEAL_MAX 32
+#define STOLEN_MAX 64
+#define LOCAL_DQ_CAP 8192
+#define FND_PATH_FD_THRESHOLD 3500
+
+struct linux_dirent64 {
+    uint64_t d_ino;
+    int64_t d_off;
+    unsigned short d_reclen;
+    unsigned char d_type;
+    char d_name[];
+};
+
+struct dent_ref {
+    const char *name;
+    uint64_t name_len;
+    int64_t d_off;
+    uint64_t ino;
+    unsigned char d_type;
+};
+
+struct global_queue {
+    pthread_mutex_t lock;
+    struct work_item **items;
+    size_t head, tail, cap;
+};
+
+struct id_node {
+    atomic_int refcount;
+    struct id_node *parent;
+    uint64_t dev;
+    uint64_t ino;
+};
+
+static struct id_node *id_node_ref(struct id_node *n);
+static void id_node_unref(struct id_node *n);
+
+struct traverse_ctx;
+struct worker {
+    struct traverse_ctx *ctx;
+    int idx;
+    struct ws_deque dq;
+    struct work_item *stolen[STOLEN_MAX];
+    int nstolen;
+    unsigned rr;
+    char *dent_buf;
+    size_t dent_cap;
+    struct dent_ref *dents;
+    size_t dents_cap;
+    char *fs_buf;
+    size_t fs_cap;
+    char *disp_buf;
+    size_t disp_cap;
+    const char **stat_names;
+    size_t stat_cap;
+    struct statx *batch_stx;
+    int *batch_err;
+    size_t batch_cap;
+    const char **target_names;
+    struct statx *target_stx;
+    int *target_err;
+    size_t target_cap;
+    int *target_idx;
+    size_t target_idx_cap;
+    struct out_buf outbuf;
+    struct regex_thread rx;
+    struct uring_worker uw;
+    struct worker_stats stats;
+};
+
+struct delete_item {
+    char *path;
+    uint32_t depth;
+};
+
+struct deferred_eval {
+    char *fs_path;
+    char *disp_path;
+    uint32_t depth;
+    int root_idx;
+    unsigned kind;
+    unsigned char d_type;
+    struct statx stx;
+    bool st_valid;
+    bool st_failed;
+};
+
+struct traverse_ctx {
+    const struct options *opt;
+    int nthreads;
+    struct worker *workers;
+    pthread_t *threads;
+    struct global_queue gq;
+    _Atomic size_t outstanding;
+    _Atomic bool stop;
+    _Atomic bool quit;
+    _Atomic int64_t results;
+    uint64_t now_sec;
+    struct output_state out;
+    pthread_mutex_t err_lock;
+    pthread_mutex_t file_out_lock;
+    struct uring_global ug;
+    char **root_disp_paths;
+    size_t nroot_paths;
+    pthread_mutex_t delete_lock;
+    pthread_mutex_t wake_lock;
+    pthread_cond_t wake_cond;
+    _Atomic uint64_t wake_gen;
+    _Atomic int sleepers;
+    bool workers_ready;
+    bool helpers_started;
+    struct delete_item *deletes;
+    size_t ndeletes, delete_cap;
+    struct deferred_eval *defers;
+    size_t ndefers, defer_cap;
+    char hostname[256];
+    char *cwd_str;
+    uint64_t post_errors;
+};
+
+struct action_env {
+    struct worker *w;
+};
+
+static _Atomic int g_signal_stop;
+
+static void fnd_signal_handler(int signo) {
+    atomic_store_explicit(&g_signal_stop, signo, memory_order_relaxed);
+}
+
+static inline bool stop_requested(const struct traverse_ctx *ctx) {
+    return atomic_load_explicit(&ctx->stop, memory_order_relaxed) ||
+           atomic_load_explicit(&g_signal_stop, memory_order_relaxed) != 0;
+}
+
+static struct work_item *work_item_new(void) {
+    struct work_item *it = xcalloc(1, sizeof(*it));
+    it->dirfd = -1;
+    return it;
+}
+
+static void work_item_destroy(struct work_item *it) {
+    if (!it)
+        return;
+    free(it->fs_path);
+    free(it->disp_path);
+    free(it->batch_dents);
+    free(it->batch_names);
+    ignore_set_unref(it->ignore);
+    id_node_unref(it->chain);
+    if (it->dirfd >= 0)
+        close(it->dirfd);
+    free(it);
+}
+
+static void gq_init(struct global_queue *q) {
+    memset(q, 0, sizeof(*q));
+    pthread_mutex_init(&q->lock, NULL);
+    q->cap = 64;
+    q->items = xmalloc(q->cap * sizeof(*q->items));
+}
+
+static void gq_destroy(struct global_queue *q) {
+    pthread_mutex_destroy(&q->lock);
+    free(q->items);
+    memset(q, 0, sizeof(*q));
+}
+
+static void gq_push(struct global_queue *q, struct work_item *it) {
+    pthread_mutex_lock(&q->lock);
+    size_t count = q->tail - q->head;
+    if (count == q->cap) {
+        size_t newcap = q->cap * 2;
+        struct work_item **arr = xmalloc(newcap * sizeof(*arr));
+        for (size_t i = 0; i < count; i++)
+            arr[i] = q->items[(q->head + i) % q->cap];
+        free(q->items);
+        q->items = arr;
+        q->cap = newcap;
+        q->head = 0;
+        q->tail = count;
+    }
+    q->items[q->tail % q->cap] = it;
+    q->tail++;
+    pthread_mutex_unlock(&q->lock);
+}
+
+static bool gq_pop(struct global_queue *q, struct work_item **out) {
+    pthread_mutex_lock(&q->lock);
+    if (q->head == q->tail) {
+        pthread_mutex_unlock(&q->lock);
+        return false;
+    }
+    *out = q->items[q->head % q->cap];
+    q->head++;
+    if (q->head == q->tail)
+        q->head = q->tail = 0;
+    pthread_mutex_unlock(&q->lock);
+    return true;
+}
+
+static struct id_node *id_node_ref(struct id_node *n) {
+    if (n)
+        atomic_fetch_add_explicit(&n->refcount, 1, memory_order_relaxed);
+    return n;
+}
+
+static void id_node_unref(struct id_node *n) {
+    while (n) {
+        int old = atomic_fetch_sub_explicit(&n->refcount, 1, memory_order_acq_rel);
+        if (old > 1)
+            break;
+        struct id_node *p = n->parent;
+        free(n);
+        n = p;
+    }
+}
+
+static bool id_chain_contains(const struct id_node *n, uint64_t dev, uint64_t ino) {
+    for (; n; n = n->parent) {
+        if (n->dev == dev && n->ino == ino)
+            return true;
+    }
+    return false;
+}
+
+static struct id_node *id_node_new(struct id_node *parent, uint64_t dev, uint64_t ino) {
+    struct id_node *n = xmalloc(sizeof(*n));
+    atomic_init(&n->refcount, 1);
+    n->parent = id_node_ref(parent);
+    n->dev = dev;
+    n->ino = ino;
+    return n;
+}
+
+static void ctx_spawn_helpers(struct traverse_ctx *ctx);
+
+static void ctx_wake_waiters(struct traverse_ctx *ctx, bool all) {
+    if (atomic_load_explicit(&ctx->sleepers, memory_order_seq_cst) <= 0)
+        return;
+    pthread_mutex_lock(&ctx->wake_lock);
+    if (all)
+        pthread_cond_broadcast(&ctx->wake_cond);
+    else
+        pthread_cond_signal(&ctx->wake_cond);
+    pthread_mutex_unlock(&ctx->wake_lock);
+}
+
+/* Takes ownership of the heap-allocated work item. */
+static bool ctx_submit(struct traverse_ctx *ctx, struct worker *w,
+                       struct work_item *it) {
+    if (stop_requested(ctx)) {
+        work_item_destroy(it);
+        return false;
+    }
+    atomic_fetch_add_explicit(&ctx->outstanding, 1, memory_order_acq_rel);
+    if (!(w && ws_push(&w->dq, it)))
+        gq_push(&ctx->gq, it);
+    if (ctx->workers_ready && !ctx->helpers_started && ctx->nthreads > 1) {
+        bool start = false;
+        pthread_mutex_lock(&ctx->wake_lock);
+        if (!ctx->helpers_started) {
+            ctx->helpers_started = true;
+            start = true;
+        }
+        pthread_mutex_unlock(&ctx->wake_lock);
+        if (start)
+            ctx_spawn_helpers(ctx);
+    }
+    atomic_fetch_add_explicit(&ctx->wake_gen, 1, memory_order_seq_cst);
+    ctx_wake_waiters(ctx, false);
+    return true;
+}
+
+static void ctx_item_done(struct traverse_ctx *ctx) {
+    size_t rem = atomic_fetch_sub_explicit(&ctx->outstanding, 1,
+                                           memory_order_acq_rel) - 1;
+    if (rem == 0 || stop_requested(ctx)) {
+        atomic_fetch_add_explicit(&ctx->wake_gen, 1, memory_order_seq_cst);
+        ctx_wake_waiters(ctx, true);
+    }
+}
+
+static bool worker_pop(struct worker *w, struct work_item **out) {
+    if (w->nstolen > 0) {
+        *out = w->stolen[--w->nstolen];
+        return true;
+    }
+    if (ws_pop(&w->dq, out))
+        return true;
+    struct traverse_ctx *ctx = w->ctx;
+    int n = ctx->nthreads;
+    unsigned start = (unsigned)((w->idx + (int)(w->rr++)) % n);
+    size_t uns = atomic_load_explicit(&ctx->outstanding, memory_order_relaxed);
+    size_t max_steal = STEAL_MAX;
+    if (uns < (size_t)n * 8)
+        max_steal = 8;
+    else if (uns < (size_t)n * 64)
+        max_steal = 16;
+    for (int off = 0; off < n; off++) {
+        int vi = (int)((start + (unsigned)off) % (unsigned)n);
+        if (vi == w->idx)
+            continue;
+        struct worker *v = &ctx->workers[vi];
+        struct work_item *tmp[STEAL_MAX];
+        size_t got = ws_steal_batch(&v->dq, tmp, max_steal);
+        if (got > 0) {
+            *out = tmp[0];
+            for (size_t i = 1; i < got && w->nstolen < STOLEN_MAX; i++)
+                w->stolen[w->nstolen++] = tmp[i];
+            return true;
+        }
+    }
+    if (gq_pop(&ctx->gq, out))
+        return true;
+    return false;
+}
+
+static void report_error(struct traverse_ctx *ctx, struct worker *w,
+                         const char *path, int err) {
+    if (w) {
+        w->stats.errors++;
+        if (err == ENOENT || err == ENOTDIR)
+            w->stats.err_enoent++;
+        else if (err == EACCES || err == EPERM)
+            w->stats.err_eacces++;
+        else if (err == ELOOP)
+            w->stats.err_eloop++;
+        else
+            w->stats.err_other++;
+    }
+    if (ctx->opt->quiet)
+        return;
+    pthread_mutex_lock(&ctx->err_lock);
+    fprintf(stderr, "fnd: %s: %s\n", path, strerror(err));
+    pthread_mutex_unlock(&ctx->err_lock);
+}
+
+/* fd mode silently skips directories it cannot access (fd convention);
+   find mode reports them and makes the run fail. */
+static void report_dir_error(struct traverse_ctx *ctx, struct worker *w,
+                             const char *path, int err) {
+    if (!ctx->opt->find_mode && (err == EACCES || err == EPERM))
+        return;
+    report_error(ctx, w, path, err);
+}
+
+static char *join_buf_len(char **buf, size_t *cap, const char *dir, size_t dl,
+                          const char *name, size_t nl, size_t *out_len) {
+    size_t need = dl + nl + 4;
+    if (*cap < need) {
+        *cap = need * 2;
+        *buf = xrealloc(*buf, *cap);
+    }
+    char *out = *buf;
+    size_t pos = 0;
+    if (dl == 0) {
+        memcpy(out, name, nl);
+        pos = nl;
+    } else if (dl == 1 && dir[0] == '/') {
+        out[pos++] = '/';
+        memcpy(out + pos, name, nl);
+        pos += nl;
+    } else {
+        memcpy(out, dir, dl);
+        pos = dl;
+        out[pos++] = '/';
+        memcpy(out + pos, name, nl);
+        pos += nl;
+    }
+    out[pos] = '\0';
+    if (out_len)
+        *out_len = pos;
+    return out;
+}
+
+static void fd_exec_handle_path(struct worker *w, const char *path);
+
+static uint32_t out_path_choice(const struct options *opt) {
+    return opt->absolute_path ? 1u : 0u;
+}
+
+static bool stats_json_requested(void);
+
+static bool measure_timings(const struct traverse_ctx *ctx) {
+    return ctx->opt->stats || stats_json_requested();
+}
+
+static void defer_dir_eval(struct traverse_ctx *ctx,
+                           const char *fs_path, const char *disp_path,
+                           uint32_t depth, int root_idx, unsigned kind,
+                           unsigned char d_type, const struct statx *stx,
+                           bool st_valid, bool st_failed) {
+    pthread_mutex_lock(&ctx->delete_lock);
+    if (ctx->ndefers == ctx->defer_cap) {
+        ctx->defer_cap = ctx->defer_cap ? ctx->defer_cap * 2 : 64;
+        ctx->defers = xrealloc(ctx->defers,
+                               ctx->defer_cap * sizeof(*ctx->defers));
+    }
+    struct deferred_eval *d = &ctx->defers[ctx->ndefers++];
+    memset(d, 0, sizeof(*d));
+    d->fs_path = xstrdup(fs_path);
+    d->disp_path = xstrdup(disp_path);
+    d->depth = depth;
+    d->root_idx = root_idx;
+    d->kind = kind;
+    d->d_type = d_type;
+    d->st_valid = st_valid;
+    d->st_failed = st_failed;
+    if (stx)
+        d->stx = *stx;
+    pthread_mutex_unlock(&ctx->delete_lock);
+}
+
+static char *fd_format_expand(const char *fmt, const char *path, size_t len,
+                              size_t *out_len) {
+    struct {
+        char *p;
+        size_t n, cap;
+    } b = {0};
+    const char *base = path + len;
+    while (base > path && base[-1] != '/')
+        base--;
+    size_t base_len = (size_t)(path + len - base);
+    const char *parent_end = base;
+    if (parent_end > path && parent_end[-1] == '/')
+        parent_end--;
+    size_t parent_len = (size_t)(parent_end - path);
+    if (parent_len == 0) {
+        base = path; base_len = len; parent_len = (size_t)(path - path);
+    }
+    size_t stem_len = base_len;
+    for (size_t i = base_len; i > 1; i--) {
+        if (base[i - 1] == '.') { stem_len = i - 1; break; }
+    }
+    #define FB_ADD(ptr,cnt) do { \
+        size_t _n = (cnt); \
+        if (b.n + _n + 1 > b.cap) { \
+            while (b.n + _n + 1 > b.cap) b.cap = b.cap ? b.cap * 2 : 128; \
+            b.p = xrealloc(b.p, b.cap); \
+        } \
+        memcpy(b.p + b.n, (ptr), _n); b.n += _n; b.p[b.n] = '\0'; \
+    } while (0)
+    const char *f = fmt;
+    while (*f) {
+        if (*f == '{') {
+            if (f[1] == '{') { FB_ADD("{", 1); f += 2; continue; }
+            if (f[1] == '}') { FB_ADD(path, len); f += 2; continue; }
+            if (f[1] == '/' && f[2] == '}') {
+                FB_ADD(base, base_len); f += 3; continue;
+            }
+            if (f[1] == '/' && f[2] == '/' && f[3] == '}') {
+                FB_ADD(path, parent_len); f += 4; continue;
+            }
+            if (f[1] == '/' && f[2] == '.' && f[3] == '}') {
+                FB_ADD(base, stem_len); f += 4; continue;
+            }
+        }
+        if (*f == '}' && f[1] == '}') { FB_ADD("}", 1); f += 2; continue; }
+        FB_ADD(f, 1); f++;
+    }
+    #undef FB_ADD
+    if (!b.p) b.p = xstrdup("");
+    if (out_len) *out_len = b.n;
+    return b.p;
+}
+
+static void append_out_bytes(struct worker *w, const char *data, size_t len) {
+    if (!len)
+        return;
+    out_emit_raw(&w->outbuf, &w->ctx->out, data, len);
+}
+
+static void record_list_details(struct worker *w, const char *path, size_t len,
+                                unsigned kind) {
+    struct statx stx;
+    int flags = w->ctx->opt->follow ? 0
+                                    : (AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT);
+    char *p = xstrndup(path, len);
+    bool ok = statx(AT_FDCWD, p, flags, STATX_BASIC_STATS, &stx) == 0;
+    char ms[11];
+    const char *rwx = "rwxrwxrwx";
+    uint32_t mode = ok ? stx.stx_mode : (kind == KIND_DIR ? S_IFDIR : S_IFREG);
+    ms[0] = kind == KIND_DIR ? 'd' : kind == KIND_SYMLINK ? 'l' :
+            kind == KIND_PIPE ? 'p' : kind == KIND_SOCKET ? 's' :
+            kind == KIND_BLOCK ? 'b' : kind == KIND_CHAR ? 'c' : '-';
+    for (int i = 0; i < 9; i++)
+        ms[i + 1] = (mode & (1u << (8 - i))) ? rwx[i] : '-';
+    ms[10] = '\0';
+    if (mode & 04000) ms[3] = (mode & 0100) ? 's' : 'S';
+    if (mode & 02000) ms[6] = (mode & 0010) ? 's' : 'S';
+    if (mode & 01000) ms[9] = (mode & 0001) ? 't' : 'T';
+    char uname[64] = "?", gname[64] = "?";
+    if (ok) {
+        struct passwd pwbuf, *pwres = NULL;
+        struct group grbuf, *grres = NULL;
+        char pbuf[4096], gbuf[4096];
+        if (getpwuid_r(stx.stx_uid, &pwbuf, pbuf, sizeof(pbuf), &pwres) == 0 &&
+            pwres)
+            snprintf(uname, sizeof(uname), "%s", pwres->pw_name);
+        else
+            snprintf(uname, sizeof(uname), "%u", stx.stx_uid);
+        if (getgrgid_r(stx.stx_gid, &grbuf, gbuf, sizeof(gbuf), &grres) == 0 &&
+            grres)
+            snprintf(gname, sizeof(gname), "%s", grres->gr_name);
+        else
+            snprintf(gname, sizeof(gname), "%u", stx.stx_gid);
+    }
+    char date[64] = "?";
+    if (ok) {
+        time_t t = (time_t)stx.stx_mtime.tv_sec;
+        struct tm tm;
+        localtime_r(&t, &tm);
+        strftime(date, sizeof(date), "%b %e %H:%M", &tm);
+    }
+    char line[4096];
+    int n;
+    if (kind == KIND_SYMLINK) {
+        char target[1024];
+        ssize_t tl = readlink(p, target, sizeof(target) - 1);
+        if (tl >= 0) { target[tl] = '\0'; }
+        else target[0] = '\0';
+        n = snprintf(line, sizeof(line),
+                     "%s %2llu %-8s %-8s %8llu %s %s -> %s\n",
+                     ms, ok ? (unsigned long long)stx.stx_nlink : 1ULL,
+                     uname, gname, ok ? (unsigned long long)stx.stx_size : 0ULL,
+                     date, p, target);
+    } else {
+        n = snprintf(line, sizeof(line),
+                     "%s %2llu %-8s %-8s %8llu %s %s\n",
+                     ms, ok ? (unsigned long long)stx.stx_nlink : 1ULL,
+                     uname, gname, ok ? (unsigned long long)stx.stx_size : 0ULL,
+                     date, p);
+    }
+    if (n > 0) {
+        if ((size_t)n > sizeof(line) - 1)
+            n = (int)(sizeof(line) - 1);
+        append_out_bytes(w, line, (size_t)n);
+    }
+    free(p);
+}
+
+static void record_hlink(struct worker *w, const char *path, size_t len) {
+    struct traverse_ctx *ctx = w->ctx;
+    char absbuf[4096];
+    const char *abs = path;
+    if (len == 0 || path[0] != '/') {
+        const char *cwd = ctx->cwd_str ? ctx->cwd_str : "";
+        size_t cl = strlen(cwd);
+        size_t add = cl && cwd[cl - 1] == '/' ? 0 : 1;
+        if (cl + add + len + 1 <= sizeof(absbuf)) {
+            memcpy(absbuf, cwd, cl);
+            size_t pos = cl;
+            if (add) absbuf[pos++] = '/';
+            memcpy(absbuf + pos, path, len);
+            pos += len;
+            absbuf[pos] = '\0';
+            abs = absbuf;
+        }
+    }
+    char open[1024];
+    int on = snprintf(open, sizeof(open), "\x1b]8;;file://%s%s\x1b\\",
+                      ctx->hostname, abs);
+    if (on > 0) {
+        if ((size_t)on < sizeof(open)) {
+            append_out_bytes(w, open, (size_t)on);
+        } else {
+            /* snprintf truncated: grow to the exact required size so the
+               full OSC-8 URL is emitted without reading past `open`. */
+            char *big = xmalloc((size_t)on + 1);
+            int n2 = snprintf(big, (size_t)on + 1,
+                              "\x1b]8;;file://%s%s\x1b\\",
+                              ctx->hostname, abs);
+            if (n2 > 0)
+                append_out_bytes(w, big, (size_t)n2);
+            free(big);
+        }
+    }
+    append_out_bytes(w, path, len);
+    append_out_bytes(w, "\x1b]8;;\x1b\\", 7);
+    char term = ctx->out.print0 ? '\0' : '\n';
+    append_out_bytes(w, &term, 1);
+}
+
+static void record_result(struct worker *w, const char *path, size_t len,
+                          unsigned kind, uint32_t mode) {
+    struct traverse_ctx *ctx = w->ctx;
+    const struct options *opt = ctx->opt;
+    int64_t max = opt->max_results;
+    bool emit = true;
+    if (max >= 0) {
+        int64_t old = atomic_fetch_add_explicit(&ctx->results, 1,
+                                                memory_order_relaxed);
+        if (old >= max)
+            emit = false;
+        if (old + 1 >= max)
+            atomic_store_explicit(&ctx->stop, true, memory_order_relaxed);
+    }
+    if (emit) {
+        if (!opt->find_mode && !opt->absolute_path) {
+            bool strip = false;
+            if (opt->strip_cwd_prefix == 1)
+                strip = true;
+            else if (opt->strip_cwd_prefix == 2)
+                strip = false;
+            else
+                strip = opt->implicit_root && !opt->print0 && !opt->fd_exec;
+            if (strip && len >= 2 && path[0] == '.' && path[1] == '/') {
+                path += 2;
+                len -= 2;
+            }
+        }
+        bool measure = measure_timings(ctx);
+        uint64_t t0 = measure ? now_monotonic_ns() : 0;
+        if (opt->fd_exec) {
+            char *p = xstrndup(path, len);
+            fd_exec_handle_path(w, p);
+            free(p);
+            w->stats.outputs++;
+        } else if (opt->format) {
+            size_t out_len = 0;
+            char *s = fd_format_expand(opt->format, path, len, &out_len);
+            append_out_bytes(w, s, out_len);
+            char term = opt->print0 ? '\0' : '\n';
+            append_out_bytes(w, &term, 1);
+            free(s);
+            w->stats.outputs++;
+        } else if (opt->list_details) {
+            record_list_details(w, path, len, kind);
+            w->stats.outputs++;
+        } else if (opt->hyperlink_mode == 1 ||
+                   (opt->hyperlink_mode == 2 && ctx->out.color)) {
+            record_hlink(w, path, len);
+            w->stats.outputs++;
+        } else {
+            bool slash = !opt->find_mode && kind == KIND_DIR;
+            out_emit_ex(&w->outbuf, &ctx->out, path, len, kind, mode, slash);
+            w->stats.outputs++;
+            if (w->outbuf.len >= w->outbuf.cap - 4096)
+                out_buf_flush(&w->outbuf, &ctx->out);
+        }
+        if (measure)
+            w->stats.ns_output += now_monotonic_ns() - t0;
+    }
+}
+
+static bool entry_stat_sync(struct worker *w, int dirfd, const char *name,
+                            int flags, struct statx *out) {
+    w->stats.statx_sync++;
+    return statx(dirfd, name, flags, STATX_BASIC_STATS, out) == 0;
+}
+
+static void batch_statx_names(struct traverse_ctx *ctx, struct worker *w,
+                              int dirfd, const char **names, size_t n,
+                              int flags, struct statx *out, int *errs) {
+    if (n == 0)
+        return;
+    int rc = -1;
+    bool force_uring = false;
+    const char *force_env = getenv("FND_URING_FORCE");
+    if (force_env && strcmp(force_env, "1") == 0 && !flags)
+        force_uring = false; /* handled below with statfs */
+    if (force_env && strcmp(force_env, "1") == 0)
+        force_uring = true;
+    if (!atomic_load(&ctx->ug.disabled)) {
+        bool tmpfs = false;
+        if (!force_uring) {
+            struct statfs sfs;
+            if (fstatfs(dirfd, &sfs) == 0 &&
+                (sfs.f_type == TMPFS_MAGIC || sfs.f_type == RAMFS_MAGIC))
+                tmpfs = true;
+        }
+        if (!tmpfs)
+            rc = uring_batch_statx(&w->uw, &ctx->ug, dirfd, names, n, flags,
+                                   out, errs, &w->stats);
+    }
+    if (rc != 0) {
+        for (size_t i = 0; i < n; i++) {
+            if (statx(dirfd, names[i], flags, STATX_BASIC_STATS, &out[i]) == 0)
+                errs[i] = 0;
+            else
+                errs[i] = errno;
+            w->stats.statx_sync++;
+        }
+    }
+}
+
+
+extern char **environ;
+
+static void action_emit_raw(struct eval_ctx *e, const char *data, size_t len) {
+    struct action_env *ae = e->action_ctx;
+    if (!ae || !ae->w || len == 0)
+        return;
+    struct worker *w = ae->w;
+    struct traverse_ctx *ctx = w->ctx;
+    bool measure = measure_timings(ctx);
+    uint64_t t0 = measure ? now_monotonic_ns() : 0;
+    out_emit_raw(&w->outbuf, &ctx->out, data, len);
+    if (measure)
+        w->stats.ns_output += now_monotonic_ns() - t0;
+}
+static void action_emit_file(struct eval_ctx *e, const char *path,
+                             const char *data, size_t len) {
+    struct action_env *ae = e->action_ctx;
+    if (!ae || !ae->w || !path || len == 0)
+        return;
+    struct worker *w = ae->w;
+    struct traverse_ctx *ctx = w->ctx;
+    int saved_err = 0;
+    /* Serialize each whole write record across workers so concurrent
+       -fprint/-fprintf actions to the same path cannot interleave, even if a
+       system call performs a partial write. */
+    pthread_mutex_lock(&ctx->file_out_lock);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        saved_err = errno;
+    } else {
+        const char *p = data;
+        size_t left = len;
+        while (left > 0) {
+            ssize_t wr = write(fd, p, left);
+            if (wr < 0) {
+                if (errno == EINTR)
+                    continue;
+                saved_err = errno;
+                break;
+            }
+            p += wr;
+            left -= (size_t)wr;
+        }
+        close(fd);
+    }
+    pthread_mutex_unlock(&ctx->file_out_lock);
+    if (saved_err)
+        report_error(ctx, w, path, saved_err);
+}
+
+static void action_quit(struct eval_ctx *e) {
+    struct action_env *ae = e->action_ctx;
+    if (!ae || !ae->w)
+        return;
+    struct traverse_ctx *ctx = ae->w->ctx;
+    atomic_store_explicit(&ctx->quit, true, memory_order_relaxed);
+    atomic_store_explicit(&ctx->stop, true, memory_order_relaxed);
+}
+
+static void schedule_dir_delete(struct traverse_ctx *ctx, const char *path,
+                                uint32_t depth) {
+    pthread_mutex_lock(&ctx->delete_lock);
+    if (ctx->ndeletes == ctx->delete_cap) {
+        ctx->delete_cap = ctx->delete_cap ? ctx->delete_cap * 2 : 16;
+        ctx->deletes = xrealloc(ctx->deletes,
+                                ctx->delete_cap * sizeof(*ctx->deletes));
+    }
+    ctx->deletes[ctx->ndeletes].path = xstrdup(path);
+    ctx->deletes[ctx->ndeletes].depth = depth;
+    ctx->ndeletes++;
+    pthread_mutex_unlock(&ctx->delete_lock);
+}
+
+static int action_delete(struct eval_ctx *e) {
+    struct action_env *ae = e->action_ctx;
+    if (!ae || !ae->w)
+        return -1;
+    struct worker *w = ae->w;
+    struct traverse_ctx *ctx = w->ctx;
+    if (e->kind == KIND_DIR) {
+        if (e->depth == 0 &&
+            (strcmp(e->path, ".") == 0 || strcmp(e->path, "/") == 0))
+            return 0;
+        schedule_dir_delete(ctx, e->fs_path, e->depth);
+        return 0;
+    }
+    int rc;
+    if (!e->use_path_stat && e->dirfd >= 0 && e->stat_name)
+        rc = unlinkat(e->dirfd, e->stat_name, 0);
+    else
+        rc = unlink(e->fs_path);
+    if (rc < 0) {
+        int err = errno;
+        if (err == EISDIR || err == EPERM) {
+            if (e->depth == 0 &&
+                (strcmp(e->path, ".") == 0 || strcmp(e->path, "/") == 0))
+                return 0;
+            schedule_dir_delete(ctx, e->fs_path, e->depth);
+            return 0;
+        }
+        report_error(ctx, w, e->path, err);
+        return -1;
+    }
+    return 0;
+}
+
+struct argv_vec {
+    char **v;
+    size_t n, cap;
+};
+
+static void av_push(struct argv_vec *av, char *s) {
+    if (av->n + 2 > av->cap) {
+        av->cap = av->cap ? av->cap * 2 : 16;
+        av->v = xrealloc(av->v, av->cap * sizeof(char *));
+    }
+    av->v[av->n++] = s;
+    av->v[av->n] = NULL;
+}
+
+static char *replace_placeholder(const char *tok, const char *path) {
+    size_t tl = strlen(tok), pl = strlen(path);
+    size_t count = 0;
+    for (const char *p = tok; (p = strstr(p, "{}")) != NULL; p += 2)
+        count++;
+    size_t need = tl + count * (pl - 2) + 1;
+    char *out = xmalloc(need);
+    size_t pos = 0;
+    for (const char *p = tok; *p; ) {
+        if (p[0] == '{' && p[1] == '}') {
+            memcpy(out + pos, path, pl);
+            pos += pl;
+            p += 2;
+        } else {
+            out[pos++] = *p++;
+        }
+    }
+    out[pos] = '\0';
+    return out;
+}
+
+static char **build_exec_argv(const struct exec_spec *spec,
+                              char **paths, size_t npaths, size_t *out_argc) {
+    struct argv_vec av = {0};
+    if (spec->has_placeholder) {
+        for (size_t i = 0; i < spec->argc; i++) {
+            const char *tok = spec->argv[i];
+            if (strstr(tok, "{}")) {
+                if (npaths > 1 && strcmp(tok, "{}") == 0) {
+                    for (size_t k = 0; k < npaths; k++)
+                        av_push(&av, xstrdup(paths[k]));
+                } else {
+                    for (size_t k = 0; k < npaths; k++)
+                        av_push(&av, replace_placeholder(tok, paths[k]));
+                }
+            } else {
+                av_push(&av, xstrdup(tok));
+            }
+        }
+    } else {
+        for (size_t i = 0; i < spec->argc; i++)
+            av_push(&av, xstrdup(spec->argv[i]));
+        if (spec->append_if_missing) {
+            for (size_t k = 0; k < npaths; k++)
+                av_push(&av, xstrdup(paths[k]));
+        }
+    }
+    if (out_argc)
+        *out_argc = av.n;
+    if (!av.v) {
+        av.v = xcalloc(1, sizeof(char *));
+        av.cap = 1;
+    }
+    return av.v;
+}
+
+static void free_exec_argv(char **argv) {
+    if (!argv)
+        return;
+    for (size_t i = 0; argv[i]; i++)
+        free(argv[i]);
+    free(argv);
+}
+
+static int spawn_command(char **argv, const char *chdir_path,
+                         struct action_env *ae) {
+    if (!argv || !argv[0])
+        return 127;
+    if (ae && ae->w)
+        out_buf_flush(&ae->w->outbuf, &ae->w->ctx->out);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (chdir_path && *chdir_path)
+        posix_spawn_file_actions_addchdir_np(&fa, chdir_path);
+    pid_t pid;
+    int rc = posix_spawnp(&pid, argv[0], &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (rc != 0) {
+        if (ae && ae->w)
+            report_error(ae->w->ctx, ae->w, argv[0], rc);
+        return 127;
+    }
+    int status = 0;
+    for (;;) {
+        pid_t wr = waitpid(pid, &status, 0);
+        if (wr == pid)
+            break;
+        if (wr < 0 && errno == EINTR) {
+            if (atomic_load_explicit(&g_signal_stop, memory_order_relaxed) != 0)
+                kill(pid, SIGTERM);
+            continue;
+        }
+        return 127;
+    }
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    if (WIFSIGNALED(status))
+        return 128 + WTERMSIG(status);
+    return 1;
+}
+
+static void exec_spec_add_pending(struct exec_spec *spec, const char *path,
+                                  const char *chdir_path) {
+    pthread_mutex_lock(&spec->lock);
+    if (spec->npending == spec->pending_cap) {
+        spec->pending_cap = spec->pending_cap ? spec->pending_cap * 2 : 16;
+        spec->pending = xrealloc(spec->pending,
+                                 spec->pending_cap * sizeof(char *));
+        spec->pending_dirs = xrealloc(spec->pending_dirs,
+                                      spec->pending_cap * sizeof(char *));
+    }
+    spec->pending[spec->npending] = xstrdup(path);
+    spec->pending_dirs[spec->npending] = chdir_path ? xstrdup(chdir_path) : NULL;
+    spec->npending++;
+    pthread_mutex_unlock(&spec->lock);
+}
+
+static void exec_derive_execdir(const struct eval_ctx *e, char **chdir_out,
+                                char **arg_out) {
+    size_t fl = e->fs_path_len;
+    size_t nl = e->name_len;
+    if (fl > nl && e->fs_path[fl - nl - 1] == '/') {
+        size_t dl = fl - nl - 1;
+        if (dl == 0)
+            *chdir_out = xstrdup("/");
+        else
+            *chdir_out = xstrndup(e->fs_path, dl);
+    } else {
+        *chdir_out = xstrdup(".");
+    }
+    size_t al = nl + 3;
+    char *arg = xmalloc(al);
+    snprintf(arg, al, "./%s", e->name);
+    *arg_out = arg;
+}
+
+static int action_run_exec(struct eval_ctx *e, struct exec_spec *spec) {
+    struct action_env *ae = e->action_ctx;
+    char *chdir_path = NULL;
+    char *path_arg = NULL;
+    if (spec->execdir) {
+        exec_derive_execdir(e, &chdir_path, &path_arg);
+    } else {
+        path_arg = xstrdup(e->path);
+    }
+    if (spec->batch) {
+        exec_spec_add_pending(spec, path_arg, spec->execdir ? chdir_path : NULL);
+        free(path_arg);
+        free(chdir_path);
+        return 0;
+    }
+    char *paths[1] = { path_arg };
+    size_t argc = 0;
+    char **argv = build_exec_argv(spec, paths, 1, &argc);
+    (void)argc;
+    int rc = spawn_command(argv, chdir_path, ae);
+    free_exec_argv(argv);
+    free(path_arg);
+    free(chdir_path);
+    return rc;
+}
+
+struct pending_ent {
+    char *path;
+    char *chdir;
+};
+
+static int pending_ent_cmp(const void *a, const void *b) {
+    const struct pending_ent *pa = a, *pb = b;
+    const char *da = pa->chdir ? pa->chdir : "";
+    const char *db = pb->chdir ? pb->chdir : "";
+    return strcmp(da, db);
+}
+
+struct spawn_job {
+    char **argv;
+    char *chdir;
+};
+
+struct job_list {
+    struct spawn_job *v;
+    size_t n, cap;
+};
+
+static void jobs_push(struct job_list *jl, char **argv, const char *chdir) {
+    if (jl->n == jl->cap) {
+        jl->cap = jl->cap ? jl->cap * 2 : 8;
+        jl->v = xrealloc(jl->v, jl->cap * sizeof(*jl->v));
+    }
+    jl->v[jl->n].argv = argv;
+    jl->v[jl->n].chdir = chdir ? xstrdup(chdir) : NULL;
+    jl->n++;
+}
+
+struct parallel_spawn_ctx {
+    struct spawn_job *jobs;
+    size_t njobs;
+    _Atomic size_t next;
+};
+
+static void *parallel_spawn_worker(void *arg) {
+    struct parallel_spawn_ctx *pc = arg;
+    for (;;) {
+        size_t i = atomic_fetch_add_explicit(&pc->next, 1,
+                                             memory_order_relaxed);
+        if (i >= pc->njobs)
+            break;
+        (void)spawn_command(pc->jobs[i].argv, pc->jobs[i].chdir, NULL);
+    }
+    return NULL;
+}
+
+static void run_spawn_jobs(struct job_list *jl, bool parallel, int concurrency,
+                           struct action_env *ae) {
+    if (jl->n == 0) {
+        free(jl->v);
+        return;
+    }
+    if (!parallel || concurrency <= 1 || jl->n <= 1) {
+        for (size_t i = 0; i < jl->n; i++)
+            (void)spawn_command(jl->v[i].argv, jl->v[i].chdir, ae);
+    } else {
+        if (ae && ae->w)
+            out_buf_flush(&ae->w->outbuf, &ae->w->ctx->out);
+        int nt = concurrency;
+        if ((size_t)nt > jl->n)
+            nt = (int)jl->n;
+        if (nt < 1)
+            nt = 1;
+        struct parallel_spawn_ctx pc;
+        pc.jobs = jl->v;
+        pc.njobs = jl->n;
+        atomic_init(&pc.next, 0);
+        pthread_t *tids = xcalloc((size_t)nt, sizeof(*tids));
+        int started = 0;
+        for (int i = 0; i < nt; i++) {
+            if (pthread_create(&tids[started], NULL, parallel_spawn_worker,
+                               &pc) == 0)
+                started++;
+        }
+        for (int i = 0; i < started; i++)
+            pthread_join(tids[i], NULL);
+        if (started == 0) {
+            for (size_t i = 0; i < jl->n; i++)
+                (void)spawn_command(jl->v[i].argv, jl->v[i].chdir, ae);
+        }
+        free(tids);
+    }
+    for (size_t i = 0; i < jl->n; i++) {
+        free_exec_argv(jl->v[i].argv);
+        free(jl->v[i].chdir);
+    }
+    free(jl->v);
+}
+
+static void flush_exec_spec(struct action_env *ae, struct exec_spec *spec,
+                            uint32_t batch_size, bool parallel,
+                            int concurrency) {
+    if (!spec || !spec->batch)
+        return;
+    pthread_mutex_lock(&spec->lock);
+    size_t n = spec->npending;
+    char **paths = spec->pending;
+    char **dirs = spec->pending_dirs;
+    spec->pending = NULL;
+    spec->pending_dirs = NULL;
+    spec->npending = spec->pending_cap = 0;
+    pthread_mutex_unlock(&spec->lock);
+    if (n == 0) {
+        free(paths);
+        free(dirs);
+        return;
+    }
+    struct job_list jl = {0};
+    if (spec->execdir) {
+        struct pending_ent *ents = xmalloc(n * sizeof(*ents));
+        for (size_t i = 0; i < n; i++) {
+            ents[i].path = paths[i];
+            ents[i].chdir = dirs ? dirs[i] : NULL;
+        }
+        qsort(ents, n, sizeof(*ents), pending_ent_cmp);
+        size_t max = batch_size ? batch_size : n;
+        size_t i = 0;
+        while (i < n) {
+            size_t j = i + 1;
+            while (j < n) {
+                const char *a = ents[i].chdir ? ents[i].chdir : "";
+                const char *b = ents[j].chdir ? ents[j].chdir : "";
+                if (strcmp(a, b) != 0)
+                    break;
+                j++;
+            }
+            const char *cdir = ents[i].chdir;
+            for (size_t start = i; start < j; start += max) {
+                size_t count = j - start;
+                if (count > max)
+                    count = max;
+                char **sub = xmalloc(count * sizeof(char *));
+                for (size_t k = 0; k < count; k++)
+                    sub[k] = ents[start + k].path;
+                size_t argc = 0;
+                char **argv = build_exec_argv(spec, sub, count, &argc);
+                (void)argc;
+                if (!(ae && ae->w && stop_requested(ae->w->ctx)))
+                    jobs_push(&jl, argv, cdir);
+                else
+                    free_exec_argv(argv);
+                free(sub);
+            }
+            i = j;
+        }
+        for (size_t k = 0; k < n; k++) {
+            free(ents[k].path);
+            free(ents[k].chdir);
+        }
+        free(ents);
+        free(paths);
+        free(dirs);
+    } else {
+        size_t max = batch_size ? batch_size : n;
+        for (size_t start = 0; start < n; start += max) {
+            size_t count = n - start;
+            if (count > max)
+                count = max;
+            size_t argc = 0;
+            char **argv = build_exec_argv(spec, paths + start, count, &argc);
+            (void)argc;
+            jobs_push(&jl, argv, NULL);
+        }
+        for (size_t i = 0; i < n; i++)
+            free(paths[i]);
+        free(paths);
+        if (dirs) {
+            for (size_t i = 0; i < n; i++)
+                free(dirs[i]);
+            free(dirs);
+        }
+    }
+    run_spawn_jobs(&jl, parallel, concurrency, ae);
+}
+
+static void flush_expr_execs(const struct expr *e, struct action_env *ae,
+                             uint32_t batch_size, bool parallel,
+                             int concurrency) {
+    if (!e)
+        return;
+    if (e->type == EXPR_PRED) {
+        if (e->pred->kind == PRED_EXEC)
+            flush_exec_spec(ae, e->pred->u.exec, batch_size, parallel,
+                            concurrency);
+        return;
+    }
+    for (size_t i = 0; i < e->nkids; i++)
+        flush_expr_execs(e->kids[i], ae, batch_size, parallel, concurrency);
+}
+
+static void fd_exec_handle_path(struct worker *w, const char *path) {
+    struct options *opt = (struct options *)w->ctx->opt;
+    struct exec_spec *spec = opt->fd_exec;
+    if (!spec)
+        return;
+    struct action_env ae = { w };
+    if (spec->batch) {
+        exec_spec_add_pending(spec, path, NULL);
+        return;
+    }
+    char *paths[1] = { (char *)path };
+    size_t argc = 0;
+    char **argv = build_exec_argv(spec, paths, 1, &argc);
+    (void)argc;
+    (void)spawn_command(argv, NULL, &ae);
+    free_exec_argv(argv);
+}
+
+static int delete_item_cmp(const void *a, const void *b) {
+    const struct delete_item *da = a, *db = b;
+    if (da->depth != db->depth)
+        return da->depth > db->depth ? -1 : 1;
+    size_t la = strlen(da->path), lb = strlen(db->path);
+    if (la != lb)
+        return la > lb ? -1 : 1;
+    return strcmp(da->path, db->path);
+}
+
+static void flush_deferred_deletes(struct traverse_ctx *ctx) {
+    if (ctx->ndeletes == 0)
+        return;
+    qsort(ctx->deletes, ctx->ndeletes, sizeof(*ctx->deletes), delete_item_cmp);
+    for (size_t i = 0; i < ctx->ndeletes; i++) {
+        if (rmdir(ctx->deletes[i].path) < 0) {
+            int err = errno;
+            ctx->post_errors++;
+            if (!ctx->opt->quiet) {
+                pthread_mutex_lock(&ctx->err_lock);
+                fprintf(stderr, "fnd: %s: %s\n", ctx->deletes[i].path,
+                        strerror(err));
+                pthread_mutex_unlock(&ctx->err_lock);
+            }
+        }
+        free(ctx->deletes[i].path);
+    }
+    free(ctx->deletes);
+    ctx->deletes = NULL;
+    ctx->ndeletes = ctx->delete_cap = 0;
+}
+
+static bool entry_is_dir_kind(unsigned kind) {
+    return kind == KIND_DIR;
+}
+
+static int deferred_eval_cmp(const void *a, const void *b) {
+    const struct deferred_eval *da = a, *db = b;
+    if (da->depth != db->depth)
+        return da->depth > db->depth ? -1 : 1;
+    size_t la = strlen(da->disp_path), lb = strlen(db->disp_path);
+    if (la != lb)
+        return la > lb ? -1 : 1;
+    return strcmp(da->disp_path, db->disp_path);
+}
+
+static void flush_deferred_evals(struct traverse_ctx *ctx) {
+    if (ctx->ndefers == 0)
+        return;
+    struct options *opt = (struct options *)ctx->opt;
+    struct worker *w = &ctx->workers[0];
+    qsort(ctx->defers, ctx->ndefers, sizeof(*ctx->defers),
+          deferred_eval_cmp);
+    for (size_t i = 0; i < ctx->ndefers; i++) {
+        struct deferred_eval *d = &ctx->defers[i];
+        if (stop_requested(ctx)) {
+            free(d->fs_path);
+            free(d->disp_path);
+            continue;
+        }
+        const char *name = path_basename(d->disp_path);
+        struct action_env aenv = { w };
+        const char *root_disp = ".";
+        if (ctx->root_disp_paths && d->root_idx >= 0 &&
+            (size_t)d->root_idx < ctx->nroot_paths)
+            root_disp = ctx->root_disp_paths[d->root_idx];
+        struct eval_ctx e = {0};
+        e.opt = opt;
+        e.name = name;
+        e.name_len = strlen(name);
+        e.path = d->disp_path;
+        e.path_len = strlen(d->disp_path);
+        e.fs_path = d->fs_path;
+        e.fs_path_len = strlen(d->fs_path);
+        e.depth = d->depth;
+        e.kind = d->kind;
+        e.d_type = d->d_type;
+        e.dirfd = -1;
+        e.stat_name = NULL;
+        e.use_path_stat = true;
+        e.follow = opt->follow;
+        e.stat_flags = (opt->follow || opt->follow_cmdline)
+                           ? 0 : (AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT);
+        if (d->st_valid) {
+            e.stx_buf = d->stx;
+            e.stx = &e.stx_buf;
+            e.st_valid = true;
+        }
+        e.st_failed = d->st_failed;
+        e.rx = &w->rx;
+        e.now_sec = ctx->now_sec;
+        e.stats = &w->stats;
+        e.emit_raw = action_emit_raw;
+        e.emit_file = action_emit_file;
+        e.action_ctx = &aenv;
+        e.delete_entry = action_delete;
+        e.run_exec = action_run_exec;
+        e.request_quit = action_quit;
+        e.root_disp = root_disp;
+        e.root_disp_len = strlen(root_disp);
+        bool measure = measure_timings(ctx);
+        uint64_t t0 = measure ? now_monotonic_ns() : 0;
+        bool matched = expr_eval(opt->expr, &e);
+        if (measure)
+            w->stats.ns_match += now_monotonic_ns() - t0;
+        if (matched && (!opt->find_mode || !opt->find_has_action)) {
+            const char *outp = opt->absolute_path ? d->fs_path : d->disp_path;
+            size_t out_len = opt->absolute_path ? strlen(d->fs_path)
+                                                : strlen(d->disp_path);
+            uint32_t mode = e.st_valid ? e.stx->stx_mode : 0;
+            record_result(w, outp, out_len, d->kind, mode);
+        }
+        free(d->fs_path);
+        free(d->disp_path);
+    }
+    free(ctx->defers);
+    ctx->defers = NULL;
+    ctx->ndefers = ctx->defer_cap = 0;
+    out_buf_flush(&w->outbuf, &ctx->out);
+}
+
+/* Process a single root entry (used for find root precheck non-directories). */
+
+/* Process a single root entry (used for find root precheck non-directories). */
+
+static bool process_root_entry(struct worker *w, struct work_item *it,
+                               const struct statx *stx, unsigned kind) {
+    struct traverse_ctx *ctx = w->ctx;
+    const struct options *opt = ctx->opt;
+    if (it->depth < opt->min_depth || it->depth > opt->max_depth)
+        return false;
+    const char *disp = it->disp_path && *it->disp_path ? it->disp_path : it->fs_path;
+    if (opt->find_mode && opt->depth_first && kind == KIND_DIR) {
+        defer_dir_eval(ctx, it->fs_path, disp, it->depth, it->root_idx, kind,
+                       0, stx, true, false);
+        return false;
+    }
+    const char *name = path_basename(disp);
+    struct action_env aenv = { w };
+    const char *root_disp = ".";
+    if (ctx->root_disp_paths && it->root_idx >= 0 &&
+        (size_t)it->root_idx < ctx->nroot_paths)
+        root_disp = ctx->root_disp_paths[it->root_idx];
+    struct eval_ctx e = {0};
+    e.opt = opt;
+    e.name = name;
+    e.name_len = strlen(name);
+    e.path = disp;
+    e.path_len = strlen(disp);
+    e.fs_path = it->fs_path;
+    e.fs_path_len = strlen(it->fs_path);
+    e.depth = 0;
+    e.kind = kind;
+    e.d_type = 0;
+    e.dirfd = -1;
+    e.use_path_stat = true;
+    e.stat_flags = (opt->follow || opt->follow_cmdline)
+                       ? 0 : (AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT);
+    e.stx_buf = *stx;
+    e.stx = &e.stx_buf;
+    e.st_valid = true;
+    e.rx = &w->rx;
+    e.now_sec = ctx->now_sec;
+    e.stats = &w->stats;
+    e.emit_raw = action_emit_raw;
+    e.emit_file = action_emit_file;
+    e.action_ctx = &aenv;
+    e.delete_entry = action_delete;
+    e.run_exec = action_run_exec;
+    e.request_quit = action_quit;
+    e.root_disp = root_disp;
+    e.root_disp_len = strlen(root_disp);
+    bool measure = measure_timings(ctx);
+    uint64_t t0 = measure ? now_monotonic_ns() : 0;
+    bool matched = expr_eval(opt->expr, &e);
+    if (measure)
+        w->stats.ns_match += now_monotonic_ns() - t0;
+    if (matched && (!opt->find_mode || !opt->find_has_action)) {
+        const char *outp = opt->absolute_path ? it->fs_path : disp;
+        record_result(w, outp, strlen(outp), kind, e.stx->stx_mode);
+    }
+    return e.prune_requested;
+}
+
+static int root_stat_flags(const struct options *opt) {
+    if (opt->follow || opt->follow_cmdline)
+        return 0;
+    return AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT;
+}
+
+static void process_dens(struct worker *w, struct work_item *it, int dirfd,
+                          struct dent_ref *dents, size_t effective,
+                          struct ignore_set *cur_set, bool git_for_children,
+                          struct id_node *cur_chain) {
+    struct traverse_ctx *ctx = w->ctx;
+    const struct options *opt = ctx->opt;
+    if (effective == 0)
+        return;
+    int stat_flags = opt->follow ? 0 : (AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT);
+    bool want_stat = opt->expr_needs_stat || ctx->out.color;
+    bool want_size_target = !opt->follow && opt->expr &&
+                            expr_needs_symlink_target(opt->expr);
+    size_t base_fs_len = strlen(it->fs_path);
+    size_t base_disp_len = strlen(it->disp_path);
+    bool measure = measure_timings(ctx);
+
+    uint64_t t_stat0 = measure ? now_monotonic_ns() : 0;
+    if (want_stat) {
+        if (w->batch_cap < effective) {
+            w->batch_cap = effective;
+            w->batch_stx = xrealloc(w->batch_stx,
+                                    w->batch_cap * sizeof(*w->batch_stx));
+            w->batch_err = xrealloc(w->batch_err,
+                                    w->batch_cap * sizeof(*w->batch_err));
+        }
+        if (w->stat_cap < effective) {
+            w->stat_cap = effective;
+            w->stat_names = xrealloc(w->stat_names,
+                                     w->stat_cap * sizeof(*w->stat_names));
+        }
+        for (size_t i = 0; i < effective; i++)
+            w->stat_names[i] = dents[i].name;
+        batch_statx_names(ctx, w, dirfd, w->stat_names, effective,
+                          stat_flags, w->batch_stx, w->batch_err);
+    }
+
+    bool has_target_batch = false;
+    if (want_size_target) {
+        size_t nsym = 0;
+        for (size_t i = 0; i < effective; i++) {
+            if (dents[i].d_type == DT_LNK)
+                nsym++;
+        }
+        if (nsym > 0) {
+            if (w->target_cap < nsym) {
+                w->target_cap = nsym;
+                w->target_names = xrealloc(w->target_names,
+                                           w->target_cap * sizeof(*w->target_names));
+                w->target_stx = xrealloc(w->target_stx,
+                                         w->target_cap * sizeof(*w->target_stx));
+                w->target_err = xrealloc(w->target_err,
+                                         w->target_cap * sizeof(*w->target_err));
+            }
+            if (w->target_idx_cap < effective) {
+                w->target_idx_cap = effective;
+                w->target_idx = xrealloc(w->target_idx,
+                                         w->target_idx_cap * sizeof(*w->target_idx));
+            }
+            size_t m = 0;
+            for (size_t i = 0; i < effective; i++) {
+                w->target_idx[i] = -1;
+                if (dents[i].d_type == DT_LNK) {
+                    w->target_idx[i] = (int)m;
+                    w->target_names[m] = dents[i].name;
+                    m++;
+                }
+            }
+            batch_statx_names(ctx, w, dirfd, w->target_names, m, 0,
+                              w->target_stx, w->target_err);
+            has_target_batch = true;
+        }
+    }
+    if (measure)
+        w->stats.ns_stat += now_monotonic_ns() - t_stat0;
+
+    for (size_t i = 0; i < effective; i++) {
+        if ((i & 0x3F) == 0 && stop_requested(ctx))
+            break;
+        struct dent_ref *ref = &dents[i];
+        const char *name = ref->name;
+        size_t name_len = ref->name_len;
+
+        size_t fs_len = 0, disp_len = 0;
+        char *fs_entry = join_buf_len(&w->fs_buf, &w->fs_cap, it->fs_path,
+                                      base_fs_len, name, name_len, &fs_len);
+        char *disp_entry = join_buf_len(&w->disp_buf, &w->disp_cap,
+                                        it->disp_path, base_disp_len,
+                                        name, name_len, &disp_len);
+        uint32_t depth = it->depth + 1;
+        w->stats.entries_scanned++;
+
+        struct statx local_stx;
+        struct statx *estx = NULL;
+        bool est_valid = false, est_failed = false;
+        if (want_stat) {
+            estx = &w->batch_stx[i];
+            if (w->batch_err[i] == 0)
+                est_valid = true;
+            else
+                est_failed = true;
+        }
+
+        unsigned kind = kind_from_dtype(ref->d_type);
+        if (opt->follow && ref->d_type == DT_LNK) {
+            if (!est_valid && !est_failed) {
+                if (entry_stat_sync(w, dirfd, name, 0, &local_stx)) {
+                    estx = &local_stx;
+                    est_valid = true;
+                } else {
+                    est_failed = true;
+                }
+            }
+            if (est_valid)
+                kind = kind_from_mode(estx->stx_mode);
+            else
+                kind = KIND_SYMLINK;
+        } else if (kind == KIND_UNKNOWN) {
+            if (!est_valid && !est_failed) {
+                if (entry_stat_sync(w, dirfd, name, stat_flags, &local_stx)) {
+                    estx = &local_stx;
+                    est_valid = true;
+                } else {
+                    est_failed = true;
+                }
+            }
+            if (est_valid)
+                kind = kind_from_mode(estx->stx_mode);
+        }
+
+        bool is_dir = (kind == KIND_DIR);
+
+        if (opt->follow && ref->d_type == DT_LNK && is_dir && est_valid && estx) {
+            uint64_t tdev = (uint64_t)makedev(estx->stx_dev_major,
+                                              estx->stx_dev_minor);
+            if (id_chain_contains(cur_chain, tdev, estx->stx_ino)) {
+                if (opt->find_mode)
+                    report_error(ctx, w, disp_entry, ELOOP);
+                w->stats.pruned_entries++;
+                continue;
+            }
+        }
+
+        if (!opt->show_hidden && name[0] == '.' &&
+            !(name[0] == '.' && name[1] == '\0') &&
+            !(name[0] == '.' && name[1] == '.' && name[2] == '\0')) {
+            if (is_dir)
+                w->stats.pruned_dirs++;
+            else
+                w->stats.pruned_entries++;
+            continue;
+        }
+
+        if (opt->ignore_enabled && cur_set &&
+            ignore_is_ignored(cur_set, fs_entry, name, is_dir)) {
+            if (is_dir)
+                w->stats.pruned_dirs++;
+            else
+                w->stats.pruned_entries++;
+            continue;
+        }
+
+        if (opt->excludes && opt->excludes->n > 0 &&
+            exclude_list_match(opt->excludes, disp_entry, name)) {
+            if (is_dir)
+                w->stats.pruned_dirs++;
+            else
+                w->stats.pruned_entries++;
+            continue;
+        }
+
+        bool matched = false;
+        bool skip_descend = false;
+        if (depth >= opt->min_depth && depth <= opt->max_depth) {
+            if (opt->find_mode && opt->depth_first && is_dir) {
+                defer_dir_eval(ctx, fs_entry, disp_entry, depth, it->root_idx,
+                               kind, ref->d_type, estx, est_valid, est_failed);
+                matched = false;
+            } else {
+            struct action_env aenv = { w };
+            const char *root_disp = ".";
+            if (ctx->root_disp_paths && it->root_idx >= 0 &&
+                (size_t)it->root_idx < ctx->nroot_paths)
+                root_disp = ctx->root_disp_paths[it->root_idx];
+            struct eval_ctx e = {0};
+            e.opt = opt;
+            e.name = name;
+            e.name_len = name_len;
+            e.path = disp_entry;
+            e.path_len = disp_len;
+            e.fs_path = fs_entry;
+            e.fs_path_len = fs_len;
+            e.depth = depth;
+            e.kind = kind;
+            e.d_type = ref->d_type;
+            e.dirfd = dirfd;
+            e.stat_name = name;
+            e.use_path_stat = false;
+            e.follow = opt->follow;
+            e.stat_flags = stat_flags;
+            e.stx = estx;
+            e.st_valid = est_valid;
+            e.st_failed = est_failed;
+            int ti = has_target_batch ? w->target_idx[i] : -1;
+            if (ti >= 0) {
+                if (w->target_err[ti] == 0) {
+                    e.target_stx = &w->target_stx[ti];
+                    e.target_valid = true;
+                } else {
+                    e.target_failed = true;
+                }
+            }
+            e.rx = &w->rx;
+            e.now_sec = ctx->now_sec;
+            e.stats = &w->stats;
+            e.emit_raw = action_emit_raw;
+    e.emit_file = action_emit_file;
+            e.action_ctx = &aenv;
+            e.delete_entry = action_delete;
+            e.run_exec = action_run_exec;
+            e.request_quit = action_quit;
+            e.root_disp = root_disp;
+            e.root_disp_len = strlen(root_disp);
+            uint64_t t_match0 = measure ? now_monotonic_ns() : 0;
+            matched = expr_eval(opt->expr, &e);
+            if (measure)
+                w->stats.ns_match += now_monotonic_ns() - t_match0;
+            skip_descend = e.prune_requested ||
+                           (opt->prune_matches && matched);
+            if (matched && (!opt->find_mode || !opt->find_has_action)) {
+                const char *outp = out_path_choice(opt) ? fs_entry : disp_entry;
+                size_t out_len = out_path_choice(opt) ? fs_len : disp_len;
+                uint32_t mode = (e.st_valid && e.stx) ? e.stx->stx_mode : 0;
+                record_result(w, outp, out_len, kind, mode);
+            }
+            }
+        }
+
+        if (is_dir && depth < opt->max_depth && !skip_descend &&
+            !stop_requested(ctx)) {
+            int pre_fd = -1;
+            bool ok = true;
+            if (fs_len >= FND_PATH_FD_THRESHOLD) {
+                int cflags = O_RDONLY | O_DIRECTORY | O_CLOEXEC |
+                             (opt->follow ? 0 : O_NOFOLLOW);
+                pre_fd = openat(dirfd, name, cflags);
+                if (pre_fd < 0) {
+                    int err = errno;
+                    if (err == EINTR && stop_requested(ctx))
+                        ;
+                    else
+                        report_dir_error(ctx, w, disp_entry, err);
+                    ok = false;
+                }
+            }
+            if (ok) {
+                struct work_item *child = work_item_new();
+                child->fs_path = xstrdup(fs_entry);
+                child->disp_path = xstrdup(disp_entry);
+                child->depth = depth;
+                child->is_root = false;
+                child->ignore_loaded = false;
+                child->root_idx = it->root_idx;
+                child->start_off = 0;
+                child->ignore = ignore_set_ref(cur_set);
+                child->in_git_repo = git_for_children;
+                child->chain = id_node_ref(cur_chain);
+                child->dirfd = pre_fd;
+                child->root_dev = it->root_dev;
+                child->root_dev_set = it->root_dev_set;
+                ctx_submit(ctx, w, child);
+            }
+        }
+    }
+}
+
+static void process_item(struct worker *w, struct work_item *it) {
+    struct traverse_ctx *ctx = w->ctx;
+    const struct options *opt = ctx->opt;
+    if (stop_requested(ctx))
+        return;
+
+    if (it->batch_dents) {
+        int dirfd = it->dirfd;
+        it->dirfd = -1;
+        if (dirfd < 0)
+            dirfd = open(it->fs_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dirfd < 0) {
+            const char *epath = (it->disp_path && *it->disp_path)
+                                  ? it->disp_path : it->fs_path;
+            report_dir_error(ctx, w, epath, errno);
+            return;
+        }
+        struct ignore_set *set = it->ignore_loaded ? it->ignore : NULL;
+        process_dens(w, it, dirfd, (struct dent_ref *)it->batch_dents,
+                     it->batch_count, set, it->in_git_repo, it->chain);
+        close(dirfd);
+        return;
+    }
+
+    bool path_long = strlen(it->fs_path) >= FND_PATH_FD_THRESHOLD;
+
+    if (opt->find_mode && it->is_root) {
+        struct statx rstx;
+        int flags = (int)root_stat_flags(opt);
+        if (statx(AT_FDCWD, it->fs_path, flags, STATX_BASIC_STATS, &rstx) == 0) {
+            unsigned k = kind_from_mode(rstx.stx_mode);
+            if (!entry_is_dir_kind(k)) {
+                (void)process_root_entry(w, it, &rstx, k);
+                return;
+            }
+            bool pruned = false;
+            if (!stop_requested(ctx))
+                pruned = process_root_entry(w, it, &rstx, k);
+            if (pruned || stop_requested(ctx))
+                return;
+        }
+    }
+
+    int dirfd;
+    if (it->dirfd >= 0) {
+        dirfd = it->dirfd;
+        it->dirfd = -1;
+    } else {
+        dirfd = open(it->fs_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
+    if (dirfd < 0) {
+        int err = errno;
+        if (err == EINTR && stop_requested(ctx))
+            return;
+        if (opt->find_mode && it->is_root && err == ENOTDIR) {
+            struct statx rstx;
+            int flags = (int)root_stat_flags(opt);
+            if (statx(AT_FDCWD, it->fs_path, flags, STATX_BASIC_STATS, &rstx) == 0) {
+                process_root_entry(w, it, &rstx, kind_from_mode(rstx.stx_mode));
+                return;
+            }
+        }
+        const char *epath = (it->disp_path && *it->disp_path) ? it->disp_path
+                                                              : it->fs_path;
+        report_dir_error(ctx, w, epath, err);
+        return;
+    }
+    w->stats.dirs_opened++;
+
+    struct id_node *cur_chain = it->chain;
+    bool own_chain = false;
+    if ((opt->follow || (opt->follow_cmdline && it->is_root) ||
+         opt->one_file_system)) {
+        struct stat st;
+        if (fstat(dirfd, &st) == 0) {
+            if (opt->one_file_system) {
+                if (!it->root_dev_set) {
+                    it->root_dev = (uint64_t)st.st_dev;
+                    it->root_dev_set = true;
+                } else if (!it->is_root && (uint64_t)st.st_dev != it->root_dev) {
+                    close(dirfd);
+                    return;
+                }
+            }
+            if (opt->follow || (opt->follow_cmdline && it->is_root)) {
+                if (id_chain_contains(it->chain, (uint64_t)st.st_dev,
+                                      (uint64_t)st.st_ino)) {
+                    if (opt->find_mode)
+                        report_error(ctx, w,
+                                     (it->disp_path && *it->disp_path) ? it->disp_path
+                                                                      : it->fs_path,
+                                     ELOOP);
+                    close(dirfd);
+                    return;
+                }
+                cur_chain = id_node_new(it->chain, (uint64_t)st.st_dev,
+                                        (uint64_t)st.st_ino);
+                own_chain = true;
+            }
+        }
+    }
+
+    struct ignore_set *cur_set = NULL;
+    bool in_git = it->in_git_repo;
+    bool ignore_ready = false;
+    struct ignore_config ic = { opt->require_git, opt->ignore_parent,
+                                opt->ignore_files, opt->n_ignore_files,
+                                opt->global_ignore };
+    bool need_prepare_root = opt->ignore_enabled && it->is_root &&
+                             !it->ignore_loaded;
+    if (opt->ignore_enabled && it->ignore_loaded) {
+        cur_set = ignore_set_ref(it->ignore);
+        ignore_ready = true;
+    }
+
+    if (it->depth >= opt->max_depth)
+        goto cleanup;
+
+    bool use_batch = false;
+    uint32_t batch_threshold = opt->shard_chunk < 512 ? opt->shard_chunk : 512;
+    if (batch_threshold == 0)
+        batch_threshold = 1;
+    size_t batch_sz = opt->shard_chunk;
+    if (batch_sz > BATCH_DENTS_MAX)
+        batch_sz = BATCH_DENTS_MAX;
+    if (batch_sz < 256)
+        batch_sz = 256;
+    bool measure = measure_timings(ctx);
+    if (!w->dent_buf) {
+        w->dent_cap = DENT_INIT_SIZE;
+        w->dent_buf = xmalloc(w->dent_cap);
+    }
+
+    for (;;) {
+        if (stop_requested(ctx))
+            break;
+        uint64_t t_scan0 = measure ? now_monotonic_ns() : 0;
+        size_t read_sz = w->dent_cap;
+        ssize_t n = syscall(SYS_getdents64, dirfd, w->dent_buf, read_sz);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            if (measure)
+                w->stats.ns_scan += now_monotonic_ns() - t_scan0;
+            report_dir_error(ctx, w,
+                             (it->disp_path && *it->disp_path) ? it->disp_path
+                                                               : it->fs_path,
+                             errno);
+            break;
+        }
+        w->stats.getdents_calls++;
+        if (n == 0) {
+            if (measure)
+                w->stats.ns_scan += now_monotonic_ns() - t_scan0;
+            break;
+        }
+        if ((size_t)n >= read_sz * 3 / 4 && w->dent_cap < DENT_BUF_SIZE) {
+            w->dent_cap = DENT_BUF_SIZE;
+            w->dent_buf = xrealloc(w->dent_buf, w->dent_cap);
+        }
+
+        size_t cnt = 0;
+        size_t pos = 0;
+        bool saw_git = false;
+        unsigned ign_mask = 0;
+        while (pos + offsetof(struct linux_dirent64, d_name) + 1 <= (size_t)n) {
+            struct linux_dirent64 *de = (void *)(w->dent_buf + pos);
+            if (de->d_reclen < offsetof(struct linux_dirent64, d_name) + 1 ||
+                pos + de->d_reclen > (size_t)n)
+                break;
+            const char *nm = de->d_name;
+            size_t nmlen = strnlen(nm, de->d_reclen -
+                                       offsetof(struct linux_dirent64, d_name));
+            if ((nmlen == 1 && nm[0] == '.') ||
+                (nmlen == 2 && nm[0] == '.' && nm[1] == '.')) {
+                pos += de->d_reclen;
+                continue;
+            }
+            if (opt->ignore_enabled && nmlen >= 4 && nm[0] == '.') {
+                if (nmlen == 4 && memcmp(nm, ".git", 4) == 0) {
+                    saw_git = true;
+                    ign_mask |= IGN_PRESENT_GIT;
+                } else if (nmlen == 10 && memcmp(nm, ".gitignore", 10) == 0) {
+                    ign_mask |= IGN_PRESENT_GITIGNORE;
+                } else if (nmlen == 7 && memcmp(nm, ".ignore", 7) == 0) {
+                    ign_mask |= IGN_PRESENT_IGNORE;
+                } else if (nmlen == 9 && memcmp(nm, ".fdignore", 9) == 0) {
+                    ign_mask |= IGN_PRESENT_FDIGNORE;
+                }
+            }
+            if (cnt < MAX_DENTS) {
+                if (cnt >= w->dents_cap) {
+                    size_t ncap = w->dents_cap ? w->dents_cap * 2 : 1024;
+                    if (ncap > MAX_DENTS)
+                        ncap = MAX_DENTS;
+                    w->dents = xrealloc(w->dents,
+                                        ncap * sizeof(*w->dents));
+                    w->dents_cap = ncap;
+                }
+                w->dents[cnt].name = nm;
+                w->dents[cnt].name_len = nmlen;
+                w->dents[cnt].d_off = de->d_off;
+                w->dents[cnt].ino = de->d_ino;
+                w->dents[cnt].d_type = de->d_type;
+                cnt++;
+            }
+            pos += de->d_reclen;
+        }
+
+        if (opt->ignore_enabled && !ignore_ready && cnt > 0) {
+            if (need_prepare_root) {
+                struct ignore_set *parent_set =
+                    ignore_set_prepare_root(it->fs_path, &ic, &in_git);
+                it->ignore = parent_set;
+                it->in_git_repo = in_git;
+                need_prepare_root = false;
+            }
+            bool complete = (cnt < MAX_DENTS) &&
+                            ((size_t)n < read_sz - 1024);
+            unsigned mask = complete ? ign_mask : IGN_PRESENT_ALL;
+            cur_set = ignore_set_enter_mask(it->ignore, it->fs_path, dirfd,
+                                            &in_git, &ic, mask);
+            ignore_ready = true;
+        }
+        bool git_for_children = in_git || saw_git;
+        if (measure)
+            w->stats.ns_scan += now_monotonic_ns() - t_scan0;
+
+        size_t effective = cnt;
+        if (!use_batch && effective >= batch_threshold && ctx->nthreads > 1 &&
+            !path_long && opt->shard_chunk > 0 &&
+            it->depth < opt->max_depth)
+            use_batch = true;
+
+        if (use_batch) {
+            for (size_t start = 0; start < effective; start += batch_sz) {
+                size_t bcount = effective - start;
+                if (bcount > batch_sz)
+                    bcount = batch_sz;
+                size_t names_len = 0;
+                for (size_t j = 0; j < bcount; j++)
+                    names_len += w->dents[start + j].name_len + 1;
+                struct work_item *b = work_item_new();
+                b->fs_path = xstrdup(it->fs_path);
+                b->disp_path = xstrdup(it->disp_path);
+                b->depth = it->depth;
+                b->is_root = it->is_root;
+                b->root_idx = it->root_idx;
+                b->ignore_loaded = true;
+                b->ignore = ignore_set_ref(cur_set);
+                b->in_git_repo = git_for_children;
+                b->chain = id_node_ref(cur_chain);
+                b->root_dev = it->root_dev;
+                b->root_dev_set = it->root_dev_set;
+                b->batch_count = bcount;
+                b->batch_names = xmalloc(names_len ? names_len : 1);
+                b->batch_dents = xcalloc(bcount, sizeof(struct dent_ref));
+                struct dent_ref *bd = b->batch_dents;
+                char *np = b->batch_names;
+                for (size_t j = 0; j < bcount; j++) {
+                    struct dent_ref *src = &w->dents[start + j];
+                    memcpy(np, src->name, src->name_len);
+                    np[src->name_len] = '\0';
+                    bd[j].name = np;
+                    bd[j].name_len = src->name_len;
+                    bd[j].d_off = src->d_off;
+                    bd[j].ino = src->ino;
+                    bd[j].d_type = src->d_type;
+                    np += src->name_len + 1;
+                }
+                b->dirfd = dup(dirfd);
+                ctx_submit(ctx, NULL, b);
+            }
+            continue;
+        }
+
+        if (effective > 0)
+            process_dens(w, it, dirfd, w->dents, effective, cur_set,
+                         git_for_children, cur_chain);
+    }
+
+cleanup:
+    if (cur_set)
+        ignore_set_unref(cur_set);
+    if (own_chain)
+        id_node_unref(cur_chain);
+    close(dirfd);
+}
+
+static void worker_run_item(struct worker *w, struct work_item *it) {
+    struct traverse_ctx *ctx = w->ctx;
+    process_item(w, it);
+    work_item_destroy(it);
+    ctx_item_done(ctx);
+}
+
+static void worker_loop(struct worker *w) {
+    struct traverse_ctx *ctx = w->ctx;
+    uint64_t wall0 = now_monotonic_ns();
+    for (;;) {
+        if (stop_requested(ctx))
+            break;
+        struct work_item *it = NULL;
+        if (worker_pop(w, &it)) {
+            worker_run_item(w, it);
+            continue;
+        }
+        if (atomic_load_explicit(&ctx->outstanding, memory_order_acquire) == 0)
+            break;
+        uint64_t idle0 = now_monotonic_ns();
+        pthread_mutex_lock(&ctx->wake_lock);
+        uint64_t gen = atomic_load_explicit(&ctx->wake_gen,
+                                            memory_order_seq_cst);
+        atomic_fetch_add_explicit(&ctx->sleepers, 1, memory_order_seq_cst);
+        bool got = worker_pop(w, &it);
+        if (!got && !stop_requested(ctx) &&
+            atomic_load_explicit(&ctx->outstanding, memory_order_acquire) > 0) {
+            while (atomic_load_explicit(&ctx->wake_gen,
+                                        memory_order_seq_cst) == gen &&
+                   !stop_requested(ctx) &&
+                   atomic_load_explicit(&ctx->outstanding,
+                                        memory_order_acquire) > 0) {
+                pthread_cond_wait(&ctx->wake_cond, &ctx->wake_lock);
+            }
+        }
+        atomic_fetch_sub_explicit(&ctx->sleepers, 1, memory_order_seq_cst);
+        pthread_mutex_unlock(&ctx->wake_lock);
+        if (got) {
+            w->stats.ns_idle += now_monotonic_ns() - idle0;
+            worker_run_item(w, it);
+            continue;
+        }
+        w->stats.ns_idle += now_monotonic_ns() - idle0;
+        if (stop_requested(ctx))
+            break;
+        if (atomic_load_explicit(&ctx->outstanding, memory_order_acquire) == 0)
+            break;
+    }
+    uint64_t tf = now_monotonic_ns();
+    out_buf_flush(&w->outbuf, &ctx->out);
+    w->stats.ns_output += now_monotonic_ns() - tf;
+    uint64_t wall = now_monotonic_ns() - wall0;
+    w->stats.ns_worker_wall += wall;
+    w->stats.ns_busy += wall - w->stats.ns_idle;
+}
+
+static void *worker_thread(void *arg) {
+    struct worker *w = arg;
+    worker_loop(w);
+    return NULL;
+}
+
+static void ctx_spawn_helpers(struct traverse_ctx *ctx) {
+    for (int i = 1; i < ctx->nthreads; i++) {
+        if (pthread_create(&ctx->threads[i], NULL, worker_thread,
+                           &ctx->workers[i]) != 0) {
+            fprintf(stderr, "fnd: failed to create worker thread\n");
+            ctx->threads[i] = 0;
+        }
+    }
+}
+
+static void worker_init(struct worker *w, struct traverse_ctx *ctx, int idx) {
+    memset(w, 0, sizeof(*w));
+    w->ctx = ctx;
+    w->idx = idx;
+    ws_init(&w->dq, LOCAL_DQ_CAP);
+    w->dent_buf = NULL;
+    w->dent_cap = 0;
+    w->dents = NULL;
+    w->dents_cap = 0;
+    w->fs_cap = 0;
+    w->fs_buf = NULL;
+    w->disp_cap = 0;
+    w->disp_buf = NULL;
+    out_buf_init(&w->outbuf);
+    regex_thread_init(&w->rx);
+    (void)ctx;
+}
+
+static void worker_destroy(struct worker *w) {
+    /* Free any remaining stolen items. */
+    while (w->nstolen > 0)
+        work_item_destroy(w->stolen[--w->nstolen]);
+    struct work_item *it = NULL;
+    while (ws_pop(&w->dq, &it))
+        work_item_destroy(it);
+    ws_destroy(&w->dq);
+    uring_worker_exit(&w->uw);
+    regex_thread_free(&w->rx);
+    out_buf_free(&w->outbuf);
+    free(w->dent_buf);
+    free(w->dents);
+    free(w->fs_buf);
+    free(w->disp_buf);
+    free(w->stat_names);
+    free(w->batch_stx);
+    free(w->batch_err);
+    free(w->target_names);
+    free(w->target_stx);
+    free(w->target_err);
+    free(w->target_idx);
+}
+
+static bool stats_json_requested(void) {
+    const char *env = getenv("FND_STATS_JSON");
+    return env && strcmp(env, "1") == 0;
+}
+
+static void print_stats(const struct options *opt, const struct worker_stats *s,
+                        int nthreads, double ms) {
+    double scan_ms = (double)s->ns_scan / 1e6;
+    double match_ms = (double)s->ns_match / 1e6;
+    double stat_ms = (double)s->ns_stat / 1e6;
+    double output_ms = (double)s->ns_output / 1e6;
+    double denom = ms > 0.0 ? ms * 1e6 * (double)nthreads : 1.0;
+    double util = (double)s->ns_busy / denom * 100.0;
+    if (util > 100.0)
+        util = 100.0;
+    if (stats_json_requested()) {
+        fprintf(stderr,
+                "fnd stats-json: {\"threads\":%d,\"time_ms\":%.3f,"
+                "\"dirs\":%llu,\"getdents\":%llu,\"entries\":%llu,"
+                "\"statx_sync\":%llu,\"statx_uring_req\":%llu,"
+                "\"statx_uring_batches\":%llu,\"uring_fallbacks\":%llu,"
+                "\"outputs\":%llu,\"errors\":%llu,\"err_enoent\":%llu,"
+                "\"err_eacces\":%llu,\"err_eloop\":%llu,\"err_other\":%llu,"
+                "\"pruned_dirs\":%llu,\"pruned_entries\":%llu,"
+                "\"phase_scan_ms\":%.3f,\"phase_match_ms\":%.3f,"
+                "\"phase_statx_ms\":%.3f,\"phase_output_ms\":%.3f,"
+                "\"utilization_pct\":%.1f}\n",
+                nthreads, ms,
+                (unsigned long long)s->dirs_opened,
+                (unsigned long long)s->getdents_calls,
+                (unsigned long long)s->entries_scanned,
+                (unsigned long long)s->statx_sync,
+                (unsigned long long)s->statx_uring_requests,
+                (unsigned long long)s->statx_uring_batches,
+                (unsigned long long)s->uring_fallbacks,
+                (unsigned long long)s->outputs,
+                (unsigned long long)s->errors,
+                (unsigned long long)s->err_enoent,
+                (unsigned long long)s->err_eacces,
+                (unsigned long long)s->err_eloop,
+                (unsigned long long)s->err_other,
+                (unsigned long long)s->pruned_dirs,
+                (unsigned long long)s->pruned_entries,
+                scan_ms, match_ms, stat_ms, output_ms, util);
+        return;
+    }
+    fprintf(stderr,
+            "fnd stats: threads=%d time_ms=%.2f dirs=%llu getdents=%llu "
+            "entries=%llu statx_sync=%llu statx_uring_req=%llu "
+            "statx_uring_batches=%llu uring_fallbacks=%llu outputs=%llu "
+            "errors=%llu err_enoent=%llu err_eacces=%llu err_eloop=%llu "
+            "err_other=%llu pruned_dirs=%llu pruned_entries=%llu "
+            "phase_scan_ms=%.2f phase_match_ms=%.2f phase_statx_ms=%.2f "
+            "phase_output_ms=%.2f utilization_pct=%.1f\n",
+            nthreads, ms,
+            (unsigned long long)s->dirs_opened,
+            (unsigned long long)s->getdents_calls,
+            (unsigned long long)s->entries_scanned,
+            (unsigned long long)s->statx_sync,
+            (unsigned long long)s->statx_uring_requests,
+            (unsigned long long)s->statx_uring_batches,
+            (unsigned long long)s->uring_fallbacks,
+            (unsigned long long)s->outputs,
+            (unsigned long long)s->errors,
+            (unsigned long long)s->err_enoent,
+            (unsigned long long)s->err_eacces,
+            (unsigned long long)s->err_eloop,
+            (unsigned long long)s->err_other,
+            (unsigned long long)s->pruned_dirs,
+            (unsigned long long)s->pruned_entries,
+            scan_ms, match_ms, stat_ms, output_ms, util);
+    (void)opt;
+}
+
+static void debug_log(const char *fmt, ...) {
+    const char *env = getenv("FND_DEBUG");
+    if (!env || !*env || strcmp(env, "0") == 0)
+        return;
+    va_list ap;
+    flockfile(stderr);
+    fprintf(stderr, "fnd debug: ");
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    funlockfile(stderr);
+}
+
+int traverse_run(const struct options *opt) {
+    /* fd mode rejects roots that are not directories up front, reports them
+       in fd style, and returns 1 only when no valid search path is left. */
+    if (!opt->find_mode) {
+        size_t valid = 0;
+        for (size_t i = 0; i < opt->nroots; i++) {
+            struct stat st;
+            if (stat(opt->roots[i], &st) == 0 && S_ISDIR(st.st_mode)) {
+                valid++;
+                continue;
+            }
+            if (!opt->quiet)
+                fprintf(stderr,
+                        "[fd error]: Search path \"%s\" is not a directory.\n",
+                        opt->roots[i]);
+        }
+        if (valid == 0) {
+            if (!opt->quiet)
+                fprintf(stderr, "[fd error]: No valid search paths given.\n");
+            return 1;
+        }
+    }
+
+    struct traverse_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.opt = opt;
+    atomic_store_explicit(&g_signal_stop, 0, memory_order_relaxed);
+    struct sigaction sa, old_int, old_term;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = fnd_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, &old_int);
+    sigaction(SIGTERM, &sa, &old_term);
+    ctx.now_sec = now_realtime_ns() / 1000000000ull;
+    uint64_t t0 = now_monotonic_ns();
+
+    int nthreads = opt->threads > 0 ? opt->threads : available_cpus();
+    if (nthreads < 1)
+        nthreads = 1;
+    int max_workers = available_cpus();
+    if (max_workers < 1)
+        max_workers = 1;
+    /* Avoid oversubscribing available CPUs: explicit -j above the online /
+       affinity CPU count only adds wakeup and cache-coherency overhead. */
+    if (nthreads > max_workers)
+        nthreads = max_workers;
+    if (nthreads > 256)
+        nthreads = 256;
+    ctx.nthreads = nthreads;
+
+    output_init(&ctx.out, opt);
+    ctx.out.stop_flag = &ctx.stop;
+    if (gethostname(ctx.hostname, sizeof(ctx.hostname) - 1) != 0)
+        ctx.hostname[0] = '\0';
+    else
+        ctx.hostname[sizeof(ctx.hostname) - 1] = '\0';
+    ctx.cwd_str = getcwd(NULL, 0);
+    gq_init(&ctx.gq);
+    pthread_mutex_init(&ctx.err_lock, NULL);
+    pthread_mutex_init(&ctx.file_out_lock, NULL);
+    pthread_mutex_init(&ctx.wake_lock, NULL);
+    pthread_cond_init(&ctx.wake_cond, NULL);
+    uring_global_init(&ctx.ug);
+    debug_log("start threads=%d roots=%zu shard_chunk=%u uring_available=%d "
+              "statx_ok=%d depth=%u simd=%s",
+              nthreads, opt->nroots, opt->shard_chunk,
+              atomic_load(&ctx.ug.available), atomic_load(&ctx.ug.statx_ok),
+              ctx.ug.depth, fnd_simd_name());
+    atomic_init(&ctx.outstanding, 0);
+    atomic_init(&ctx.wake_gen, 0);
+    atomic_init(&ctx.sleepers, 0);
+    atomic_init(&ctx.stop, false);
+    atomic_init(&ctx.quit, false);
+    atomic_init(&ctx.results, 0);
+    pthread_mutex_init(&ctx.delete_lock, NULL);
+    ctx.root_disp_paths = opt->nroots ? xcalloc(opt->nroots, sizeof(char *)) : NULL;
+    ctx.nroot_paths = opt->nroots;
+
+    ctx.workers = xcalloc((size_t)nthreads, sizeof(*ctx.workers));
+    ctx.threads = xcalloc((size_t)nthreads, sizeof(*ctx.threads));
+    for (int i = 0; i < nthreads; i++)
+        worker_init(&ctx.workers[i], &ctx, i);
+
+    /* Initialize root tasks. */
+    for (size_t i = 0; i < opt->nroots; i++) {
+        const char *root = opt->roots[i];
+        if (!opt->find_mode) {
+            struct stat st;
+            if (stat(root, &st) != 0 || !S_ISDIR(st.st_mode))
+                continue;
+        }
+        char *fs_abs = lexical_abs(root);
+        char *disp;
+        if (opt->find_mode)
+            disp = path_trim_slashes(root);
+        else if (opt->implicit_root)
+            disp = xstrdup(".");
+        else
+            disp = path_trim_slashes(root);
+
+        struct work_item *it = work_item_new();
+        it->fs_path = fs_abs;
+        it->disp_path = disp;
+        it->depth = 0;
+        it->is_root = true;
+        it->ignore_loaded = false;
+        it->root_idx = (int)i;
+        it->start_off = 0;
+        it->ignore = NULL;
+        it->in_git_repo = false;
+        ctx.root_disp_paths[i] = xstrdup(disp);
+        ctx_submit(&ctx, NULL, it);
+    }
+
+    if (opt->max_results == 0)
+        atomic_store(&ctx.stop, true);
+
+    ctx.workers_ready = true;
+    ctx.helpers_started = (nthreads == 1);
+    /* Run worker 0 on the calling thread. Helpers are created lazily on the
+       first additional work submission, so trivial directories avoid thread
+       startup costs while large directories still get parallelism. */
+    worker_loop(&ctx.workers[0]);
+    for (int i = 1; i < nthreads; i++) {
+        if (ctx.threads[i])
+            pthread_join(ctx.threads[i], NULL);
+    }
+
+    /* Strict -depth: evaluate deferred directories after children. */
+    flush_deferred_evals(&ctx);
+
+    /* Flush batched -exec/-X commands and deferred directory deletions. */
+    struct action_env flush_env = { nthreads > 0 ? &ctx.workers[0] : NULL };
+    int exec_concurrency = opt->threads > 0 ? opt->threads : available_cpus();
+    if (opt->fd_exec)
+        flush_exec_spec(&flush_env, opt->fd_exec, opt->batch_size, false, 1);
+    flush_expr_execs(opt->expr, &flush_env, opt->batch_size,
+                     opt->parallel_exec, exec_concurrency);
+    flush_deferred_deletes(&ctx);
+
+    /* Gather stats. */
+    struct worker_stats total;
+    memset(&total, 0, sizeof(total));
+    for (int i = 0; i < nthreads; i++) {
+        struct worker_stats *s = &ctx.workers[i].stats;
+        total.dirs_opened += s->dirs_opened;
+        total.getdents_calls += s->getdents_calls;
+        total.entries_scanned += s->entries_scanned;
+        total.statx_sync += s->statx_sync;
+        total.statx_uring_requests += s->statx_uring_requests;
+        total.statx_uring_batches += s->statx_uring_batches;
+        total.uring_fallbacks += s->uring_fallbacks;
+        total.outputs += s->outputs;
+        total.errors += s->errors;
+        total.err_enoent += s->err_enoent;
+        total.err_eacces += s->err_eacces;
+        total.err_eloop += s->err_eloop;
+        total.err_other += s->err_other;
+        total.pruned_dirs += s->pruned_dirs;
+        total.pruned_entries += s->pruned_entries;
+        total.ns_scan += s->ns_scan;
+        total.ns_match += s->ns_match;
+        total.ns_stat += s->ns_stat;
+        total.ns_output += s->ns_output;
+        total.ns_worker_wall += s->ns_worker_wall;
+        total.ns_idle += s->ns_idle;
+        total.ns_busy += s->ns_busy;
+    }
+    total.errors += ctx.post_errors;
+    total.err_other += ctx.post_errors;
+
+    for (int i = 0; i < nthreads; i++)
+        worker_destroy(&ctx.workers[i]);
+    free(ctx.workers);
+    free(ctx.threads);
+
+    /* Drain anything left in the global queue. */
+    struct work_item *leftover = NULL;
+    while (gq_pop(&ctx.gq, &leftover))
+        work_item_destroy(leftover);
+
+    uint64_t t1 = now_monotonic_ns();
+    double ms = (double)(t1 - t0) / 1e6;
+    if (opt->stats || stats_json_requested())
+        print_stats(opt, &total, nthreads, ms);
+    debug_log("done threads=%d time_ms=%.2f entries=%llu errors=%llu",
+              nthreads, ms, (unsigned long long)total.entries_scanned,
+              (unsigned long long)total.errors);
+
+    for (size_t i = 0; i < ctx.nroot_paths; i++)
+        free(ctx.root_disp_paths[i]);
+    free(ctx.root_disp_paths);
+    free(ctx.cwd_str);
+    pthread_mutex_destroy(&ctx.delete_lock);
+    pthread_mutex_destroy(&ctx.file_out_lock);
+    pthread_mutex_destroy(&ctx.err_lock);
+    pthread_cond_destroy(&ctx.wake_cond);
+    pthread_mutex_destroy(&ctx.wake_lock);
+    gq_destroy(&ctx.gq);
+    output_destroy(&ctx.out);
+    sigaction(SIGINT, &old_int, NULL);
+    sigaction(SIGTERM, &old_term, NULL);
+    int sig = atomic_load_explicit(&g_signal_stop, memory_order_relaxed);
+    if (sig != 0)
+        return 128 + sig;
+    if (atomic_load_explicit(&ctx.out.pipe_error, memory_order_relaxed))
+        return 1;
+    return total.errors > 0 ? 1 : 0;
+}
