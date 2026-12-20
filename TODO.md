@@ -247,11 +247,30 @@ grep 模式：
 
 ## 5. 工程/发布
 
-- [ ] GitHub Actions/CI workflow：Release、ASan+UBSan+LSan、TSan、valgrind、
+- [x] GitHub Actions/CI workflow：Release、ASan+UBSan+LSan、TSan、valgrind、
       cppcheck、scan-build、bench smoke、`MTGREP_SIMD=0` 差分。
-- [ ] shell completions 文件安装（`--generate` 已能输出基础补全）。
-- [ ] 完整 man page 选项逐项说明与安装验收。
-- [ ] 完整发布打包与基线数据归档（full baseline 与 quick baseline）。
+      - 已完成：新增 `.github/workflows/ci.yml`，包含 `release`（Release 构建、
+        ctest、安装验收、bench smoke JSON、TGZ/DEB/RPM/源码包与 SHA256、包元数据与
+        内容校验、tag 发布）、`asan`、`tsan`、`valgrind`、`static-analysis`（cppcheck + scan-build）、
+        `scalar`（`MTGREP_SIMD=OFF` 全量测试）；CI 安装 ripgrep 16.0.0 并运行
+        四种工具对比/差分。
+- [x] shell completions 文件安装（`--generate` 已能输出基础补全）。
+      - 已完成：`completions/mtgrep.bash`、`completions/_mtgrep`、
+        `completions/mtgrep.fish` 覆盖全部 135 个长选项；CMake 安装到
+        bash-completion/zsh/fish 标准目录；`--generate=complete-*` 改为在构建时
+        嵌入同一份补全文件，保证输出与安装文件逐字节一致。
+- [x] 完整 man page 选项逐项说明与安装验收。
+      - 已完成：重写 `docs/mtgrep.1`（约 500 行），逐项说明全部 135 个长选项并
+        补充模式差异、正则引擎、环境变量、退出码、文件位置等章节；`--generate=man`
+        改为嵌入同一份 man 源文件；`tests/test_release.py` 校验选项覆盖与 EOF/输出
+        一致性；`tests/install_check.sh` 验证安装后的二进制、man、补全和文档。
+- [x] 完整发布打包与基线数据归档（full baseline 与 quick baseline）。
+      - 已完成：CMake/CPack 支持 TGZ + DEB + RPM 二进制包、源码包及 SHA256 校验和，
+        RPM 包含 license/group/vendor/URL 与自动共享库依赖元数据，
+        安装文档/基准基线/completions；`bench/bench.py` 支持 `--output` 写出完整
+        JSON 报告（含验证与 speedups）、`--baseline`/`--regression-threshold` 做
+        同机回归检查；归档 `bench/baseline_quick.json` 与
+        `bench/baseline_full.json`；bench README 记录用法与阈值。
 
 ## 已完成（摘要）
 
@@ -264,5 +283,5 @@ grep 模式：
 - [x] 自研正则引擎（BRE/ERE/Rust+JIT/最左最长/UTF-8/locale collating）；
       字面量快路径 + 保守 mandatory literal 预过滤 + 64KiB 流式读取 +
       显式 `--mmap` 分块 mmap + AVX2/标量运行时分派。
-- [x] 单元/fuzz/差分集成测试（integration 现 3799 项检查）、bench 四项工具同表对比与基线检查、
-      baseline_small。
+- [x] 单元/fuzz/差分集成测试（integration 现 3799 项检查）、release 发布面检查、
+      bench 四项工具同表对比与 quick/full JSON 基线归档。

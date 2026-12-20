@@ -36,6 +36,26 @@
 - Documentation: README, TODO (unimplemented options and PCRE2 replacement
   plan), NOTICE, CHANGELOG, bench README, man page and implementation notes.
 
+### TODO.md §5 release engineering
+- Added `.github/workflows/ci.yml`: Release build/tests/install-check/CPack
+  (TGZ/DEB/RPM plus package metadata validation)/bench smoke,
+  ASan+UBSan+LSan, TSan, valgrind, cppcheck+scan-build, and scalar
+  (`MTGREP_SIMD=OFF`) jobs; tag pushes publish GitHub Release assets.
+- Added full shell completions (`completions/mtgrep.bash`, `_mtgrep`,
+  `mtgrep.fish`) covering all 135 long options, installed by CMake into standard
+  bash/zsh/fish directories.
+- Rewrote `docs/mtgrep.1` as a complete ~500-line man page documenting every
+  long option, mode differences, regex engines, environment variables, exit
+  status and installed file locations. `--generate=man|complete-*` now emits
+  build-embedded copies byte-identical to the installed files.
+- Added `tests/test_release.py` (man/completion coverage + `--generate` parity)
+  and `tests/install_check.sh` (installed tree acceptance).
+- Added CPack TGZ/DEB/RPM/source packaging with SHA256 checksums and
+  documentation/baseline installation; RPM packages include license, group,
+  vendor, URL and automatic shared-library requirements; benchmark harness now
+  supports `--output` JSON reports and `--baseline` regression checks.
+- Archived `bench/baseline_quick.json` and `bench/baseline_full.json`.
+
 ### TODO.md §2 command-line options (implemented)
 - ripgrep mode: `--replace/-r`, `--json`, `--multiline/-U/--multiline-dotall`,
   `--search-zip/-z` (gzip/xz native, bzip2/zstd external), `--pre/--pre-glob`,

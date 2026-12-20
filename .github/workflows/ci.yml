@@ -1,0 +1,238 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: 2
+
+jobs:
+  release:
+    name: Release build, tests, install, package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config python3 \
+            libpcre2-dev liblzma-dev zlib1g-dev \
+            man-db groff-base curl ca-certificates rpm
+
+      - name: Install ripgrep 16.0.0
+        run: |
+          curl -fsSL -o /tmp/rg.tar.gz \
+            https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf /tmp/rg.tar.gz -C /tmp
+          sudo install /tmp/ripgrep-16.0.0-x86_64-unknown-linux-musl/rg /usr/local/bin/rg
+          rg --version | head -1
+          grep --version | head -1
+
+      - name: Configure and build (Release)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"${CMAKE_BUILD_PARALLEL_LEVEL}"
+
+      - name: Run CTest suite
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Install and run install acceptance
+        run: |
+          cmake --install build --prefix /tmp/mtgrep-install
+          sh tests/install_check.sh /tmp/mtgrep-install "$PWD"
+
+      - name: Benchmark smoke test (JSON report)
+        run: |
+          python3 bench/bench.py --quick \
+            --datasets small-tree --workloads fixed_hit,regex \
+            --threads 1,2 --runs 1 --warmups 0 \
+            --rg "$(command -v rg)" --grep /usr/bin/grep \
+            --output /tmp/bench-smoke.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open('/tmp/bench-smoke.json'))
+          assert d['schema_version'] == 1
+          assert d['results'] and not d['validation_mismatches']
+          print('bench smoke JSON ok:', len(d['results']), 'entries')
+          PY
+
+      - name: Build binary and source packages
+        run: |
+          cd build
+          cpack --config CPackConfig.cmake
+          cpack --config CPackSourceConfig.cmake
+          ls -lh mtgrep-* mtgrep_*.deb mtgrep-*.rpm 2>/dev/null || true
+
+      - name: Validate package metadata and contents
+        run: |
+          deb=$(ls build/mtgrep_*.deb)
+          rpm=$(ls build/mtgrep-*.rpm)
+          dpkg-deb -I "$deb"
+          dpkg-deb -c "$deb" | grep './usr/bin/mtgrep' >/dev/null
+          mkdir -p /tmp/rpmdb
+          rpm --dbpath /tmp/rpmdb -qpi "$rpm"
+          rpm --dbpath /tmp/rpmdb -qpl "$rpm" | grep '/usr/bin/mtgrep' >/dev/null
+          rpm --dbpath /tmp/rpmdb -qp \
+            --qf '%{NAME} %{VERSION} %{RELEASE} %{ARCH} %{LICENSE}\n' "$rpm"
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mtgrep-release-packages
+          path: |
+            build/mtgrep-*.tar.gz
+            build/mtgrep*.deb
+            build/mtgrep-*.rpm
+            build/mtgrep*.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release for tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            build/mtgrep-*.tar.gz build/mtgrep*.deb build/mtgrep-*.rpm \
+            build/mtgrep*.sha256 \
+            --title "mtgrep $GITHUB_REF_NAME" --generate-notes
+
+  asan:
+    name: ASan + UBSan + LSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config python3 \
+            libpcre2-dev liblzma-dev zlib1g-dev curl ca-certificates
+      - name: Install ripgrep 16.0.0
+        run: |
+          curl -fsSL -o /tmp/rg.tar.gz \
+            https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf /tmp/rg.tar.gz -C /tmp
+          sudo install /tmp/ripgrep-16.0.0-x86_64-unknown-linux-musl/rg /usr/local/bin/rg
+      - name: Build with sanitizers
+        run: |
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DMTGREP_ASAN=ON
+          cmake --build build-asan -j"${CMAKE_BUILD_PARALLEL_LEVEL}"
+      - name: Run tests under ASan/UBSan/LSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-asan --output-on-failure
+
+  tsan:
+    name: TSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config python3 \
+            libpcre2-dev liblzma-dev zlib1g-dev curl ca-certificates
+      - name: Install ripgrep 16.0.0
+        run: |
+          curl -fsSL -o /tmp/rg.tar.gz \
+            https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf /tmp/rg.tar.gz -C /tmp
+          sudo install /tmp/ripgrep-16.0.0-x86_64-unknown-linux-musl/rg /usr/local/bin/rg
+      - name: Build with ThreadSanitizer
+        run: |
+          cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DMTGREP_TSAN=ON
+          cmake --build build-tsan -j"${CMAKE_BUILD_PARALLEL_LEVEL}"
+      - name: Run tests under TSan
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: ctest --test-dir build-tsan --output-on-failure
+
+  valgrind:
+    name: Valgrind
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libpcre2-dev liblzma-dev \
+            zlib1g-dev valgrind
+      - name: Build (Debug)
+        run: |
+          cmake -S . -B build-vg -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-vg -j"${CMAKE_BUILD_PARALLEL_LEVEL}"
+      - name: Run unit and fuzz smoke under valgrind
+        run: |
+          valgrind --error-exitcode=1 --leak-check=full \
+            --errors-for-leak-kinds=definite,possible \
+            ./build-vg/tests/test_unit
+          valgrind --error-exitcode=1 --leak-check=full \
+            --errors-for-leak-kinds=definite,possible \
+            ./build-vg/tests/test_fuzz
+          printf 'needle\n' > /tmp/vg-input.txt
+          valgrind --error-exitcode=1 --leak-check=full \
+            --errors-for-leak-kinds=definite,possible \
+            ./build-vg/mtgrep --mode ripgrep -n needle /tmp/vg-input.txt
+
+  static-analysis:
+    name: Static analysis (cppcheck + scan-build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang clang-tools cppcheck cmake pkg-config \
+            libpcre2-dev liblzma-dev zlib1g-dev
+      - name: cppcheck
+        run: |
+          cppcheck --enable=warning,performance,portability \
+            --error-exitcode=1 --std=c11 --inline-suppr \
+            --suppress=missingIncludeSystem \
+            -I src -D_GNU_SOURCE \
+            src/*.c tests/test_unit.c tests/test_fuzz.c
+      - name: scan-build
+        run: |
+          cmake -S . -B build-scan -DCMAKE_BUILD_TYPE=Debug
+          scan-build --status-bugs -o scan-reports \
+            cmake --build build-scan -j"${CMAKE_BUILD_PARALLEL_LEVEL}"
+
+  scalar:
+    name: Scalar fallback (MTGREP_SIMD=OFF)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config python3 \
+            libpcre2-dev liblzma-dev zlib1g-dev curl ca-certificates
+      - name: Install ripgrep 16.0.0
+        run: |
+          curl -fsSL -o /tmp/rg.tar.gz \
+            https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf /tmp/rg.tar.gz -C /tmp
+          sudo install /tmp/ripgrep-16.0.0-x86_64-unknown-linux-musl/rg /usr/local/bin/rg
+      - name: Build and test scalar fallback
+        run: |
+          cmake -S . -B build-scalar -DCMAKE_BUILD_TYPE=Release -DMTGREP_SIMD=OFF
+          cmake --build build-scalar -j"${CMAKE_BUILD_PARALLEL_LEVEL}"
+          ctest --test-dir build-scalar --output-on-failure

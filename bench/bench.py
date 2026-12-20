@@ -3,7 +3,8 @@
 
 Generates deterministic synthetic datasets (cached under --data-dir), measures
 wall time over a thread ladder, validates sorted output and exit codes against
-the reference tool for each mode, and prints results to stdout.
+the reference tool for each mode, and prints results to stdout.  Use --output
+to archive the full JSON report and --baseline for regression checks.
 
 Reference tools are optional: --rg enables ripgrep comparisons, and --grep
 defaults to grep found in PATH.  If --rg is omitted, ripgrep workloads are
@@ -387,7 +388,15 @@ def main():
     ap.add_argument("--metrics", action="store_true",
                     help="include rusage metrics in the terminal results")
     ap.add_argument("--profile", action="store_true")
+    ap.add_argument("--output", default=None,
+                    help="write the complete JSON report to this path")
+    ap.add_argument("--baseline", default=None,
+                    help="compare results against a baseline JSON report")
+    ap.add_argument("--regression-threshold", type=float, default=0.20,
+                    help="allowed median slowdown vs baseline (default 0.20 = 20%%)")
     args = ap.parse_args()
+    if args.regression_threshold < 0:
+        die("--regression-threshold must be >= 0")
 
     mtgrep = os.path.abspath(args.mtgrep)
     rg = os.path.abspath(args.rg) if args.rg else None
@@ -519,7 +528,7 @@ def main():
         print(f"bench: output validation passed ({len(validations)} checks)",
               flush=True)
 
-    # Print full results to stdout instead of writing a JSON report file.
+    # Print full results to stdout; optionally archive the same matrix as JSON.
     # Group entries by dataset, with a titled table header for each group.
     hdr = (f"{'workload':<11} {'tool':<16} {'thr':>4} "
            f"{'rc':>3} {'median(ms)':>11} {'min(ms)':>10} {'p95(ms)':>10}")
@@ -584,6 +593,73 @@ def main():
             worst = min(vals)
             print(f"  mode={mode} threads={thr} n={len(vals)} "
                   f"geomean={geo:.3f}x worst={worst:.3f}x")
+
+    report = {
+        "schema_version": 1,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "quick": bool(args.quick),
+        "cpus": cpus,
+        "ladder": ladder,
+        "runs": runs,
+        "warmups": args.warmups,
+        "datasets": datasets,
+        "workloads": wl_names,
+        "tools": active_tools,
+        "validation_checks": len(validations),
+        "validation_mismatches": mismatches,
+        "results": results,
+        "validations": validations,
+        "speedups": speedups,
+    }
+    if args.output:
+        out_dir = os.path.dirname(os.path.abspath(args.output))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(args.output, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, sort_keys=True)
+            f.write("\n")
+        print(f"bench: wrote JSON report to {args.output}", flush=True)
+
+    baseline_failures = []
+    if args.baseline:
+        try:
+            with open(args.baseline, encoding="utf-8") as f:
+                baseline = json.load(f)
+        except Exception as exc:
+            die(f"cannot read baseline {args.baseline}: {exc}")
+        base_results = baseline.get("results")
+        if not isinstance(base_results, list):
+            die(f"invalid baseline report: {args.baseline}")
+        base_by_key = {
+            (e["dataset"], e["workload"], e["tool"], str(e["threads"])): e
+            for e in base_results
+            if isinstance(e, dict) and "dataset" in e and "workload" in e
+            and "tool" in e and "threads" in e and "median" in e
+        }
+        compared = 0
+        regressions = []
+        for e in results:
+            key = (e["dataset"], e["workload"], e["tool"], str(e["threads"]))
+            b = base_by_key.get(key)
+            if not b or b["median"] <= 0 or e["median"] <= 0:
+                continue
+            if b["median"] < 0.002:
+                continue
+            ratio = e["median"] / b["median"]
+            compared += 1
+            if ratio > 1.0 + args.regression_threshold:
+                regressions.append((ratio, key, b["median"], e["median"]))
+        print(f"bench: baseline comparison vs {args.baseline}: "
+              f"compared={compared} threshold=+{args.regression_threshold * 100:.1f}%",
+              flush=True)
+        for ratio, key, old, new in sorted(regressions, reverse=True):
+            ds, wl, tool, thr = key
+            msg = (f"regression {ds}/{wl} {tool} threads={thr}: "
+                   f"{old * 1000:.3f}ms -> {new * 1000:.3f}ms ({ratio:.3f}x)")
+            print("  " + msg)
+            baseline_failures.append(msg)
+        if not baseline_failures:
+            print("bench: no baseline regressions", flush=True)
 
     if args.enforce_targets:
         failed_targets = []
@@ -655,7 +731,7 @@ def main():
         else:
             print("bench: strace not available; skipping --profile")
 
-    if mismatches:
+    if mismatches or baseline_failures:
         sys.exit(1)
     return 0
 

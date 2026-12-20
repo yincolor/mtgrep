@@ -2981,8 +2981,7 @@ static int stream_brotli_lib(struct search_worker *w, int fd,
                 break;
             }
             if (n == 0) {
-                if (avail_in == 0)
-                    rc = -1;
+                rc = -1;
                 break;
             }
             next_in = inbuf;
@@ -3224,7 +3223,7 @@ static void ml_add_escape_to_set(unsigned char set[256], const char **pp,
         return;
     char c = *p++;
     switch (c) {
-    case 'n': ml_set_range(set, '\n', '\n'); if (single) *sv = '\n'; *single = true; break;
+    case 'n': ml_set_range(set, '\n', '\n'); *sv = '\n'; *single = true; break;
     case 'r': ml_set_range(set, '\r', '\r'); *single = true; *sv = '\r'; break;
     case 't': ml_set_range(set, '\t', '\t'); *single = true; *sv = '\t'; break;
     case 'f': ml_set_range(set, '\f', '\f'); *single = true; *sv = '\f'; break;

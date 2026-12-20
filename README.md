@@ -14,9 +14,10 @@
 
 ## 构建
 
-依赖：GCC/Clang、CMake ≥ 3.16、pkg-config、`libpcre2-8`、pthreads、Python 3
-（仅测试与基准脚本需要）。参考工具默认路径：
-`/opt/code/C/tools/ripgrep/rg`、`/usr/bin/grep`。
+依赖：GCC/Clang、CMake ≥ 3.16、pkg-config、`libpcre2-8`、`liblzma`、zlib、
+pthreads、Python 3（仅测试与基准脚本需要）。参考工具默认从 `PATH` 查找
+`rg`/`grep`，本仓库开发环境也兼容 `/opt/code/C/tools/ripgrep/rg` 与
+`/usr/bin/grep`。
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -43,7 +44,23 @@ ctest --test-dir build-tsan --output-on-failure
 cmake -S . -B build-scalar -DMTGREP_SIMD=OFF -DCMAKE_BUILD_TYPE=Release
 ```
 
-安装：`cmake --install build`（安装二进制和 `mtgrep(1)` man page）。
+安装：`cmake --install build`（可用 `--prefix` 指定前缀）。安装内容包括
+`bin/mtgrep`、`share/man/man1/mtgrep.1`、bash/zsh/fish shell 补全以及
+`share/doc/mtgrep` 下的 README/TODO/CHANGELOG/NOTICE 与基准基线。补全文件源码位于
+`completions/`；`mtgrep --mode ripgrep --generate=man|complete-bash|complete-zsh|complete-fish`
+的输出与安装文件逐字节一致。
+
+发布打包（TGZ、DEB 与 RPM，含 SHA256 校验和）：
+
+```bash
+cd build
+cpack --config CPackConfig.cmake           # TGZ/DEB/RPM 包 + .sha256
+cpack --config CPackSourceConfig.cmake     # 源码包 + .sha256
+```
+
+CI workflow 位于 `.github/workflows/ci.yml`，覆盖 Release 构建/测试/安装验收/打包（TGZ/DEB/RPM）、
+ASan+UBSan+LSan、TSan、valgrind、cppcheck、scan-build、bench smoke 和
+`MTGREP_SIMD=OFF` 标量回退。
 
 ## 使用示例
 
@@ -142,36 +159,27 @@ mtgrep --mode ripgrep --files -g '*.txt' .
 
 ## 已知兼容差异（v0.1）
 
-本版本按字节/ASCII 语义工作，不开启 PCRE2 UTF/UCP：
-
-- 默认正则表达式由 PCRE2 8-bit（JIT）+ 自研字面量/预过滤快路径执行；ripgrep
-  模式会对 Rust regex 的明显超集语法（lookaround、反向引用、断言等）在未加
-  `-P` 时做拒绝校验，但 Unicode 默认语义、`\d`/`\w` 等类与 Rust regex 的完整
-  差异尚未实现（后续替换自研引擎的计划见 TODO.md）。
-- grep 模式的 BRE/ERE 通过翻译到 PCRE2 执行；常用语法和 GNU 扩展一致，但
-  POSIX 最左最长匹配区间语义在 `-o`/颜色高亮与 GNU grep 个别 alternation 场景
-  可能不同；UTF-8 locale 下的多字节边界处理也未完全复制 GNU grep。
-- 非 UTF-8 内容/文件名按原始字节处理，适合 `LC_ALL=C` 差分；GNU grep 在某些
-  UTF-8 locale 下会把非法字节序列当二进制。
-- ripgrep 二进制文件目录遍历默认静默跳过（显式文件报告 binary message），与
-  rg 16 的普通选项行为对齐；空模式/`-v`/`--passthru` 与 rg 在二进制边界上
-  的极端组合可能不同。
-- 内置 type 列表为常用子集，`--type-list` 输出格式一致但条目少于 ripgrep。
+- grep 模式 BRE/ERE 与 ripgrep 模式常用 Rust regex（非 `--pcre2`/`-P`/
+  `--auto-hybrid-regex`）默认使用自研引擎 `src/engine.c`；grep locale 括号表达式
+  由 glibc GNU regex API 覆盖。PCRE2 8-bit + JIT 保留给显式 `--pcre2`/`-P` 与
+  PCRE 语法/auto-hybrid 回退。
+- grep 模式 locale/UTF-8 多字节语义、POSIX 最左最长 `-o`/颜色区间、collating/
+  equivalence 类已与 GNU grep 3.12 对齐；剩余架构演进项见 TODO.md §1。
+- 内置 type 列表共 231 项，`--type-list` 输出与 ripgrep 16 逐项一致。
 - 颜色使用与 rg/grep 默认码一致的固定样式，暂不读取 `LS_COLORS`。
-- 目前仍待补齐的主要差距见 `TODO.md §2.2`：grep locale/UTF-8 多字节语义、
-  完整 GNU regex/BRE/ERE 边角语义、部分 GNU grep 长尾选项与 `-o` 回退路径
-  最左最长语义、multiline 跨行替换的极端行列展开细节。未实现/非法选项仍
-  统一报错退出 2。
 - `--encoding` 通过 iconv 支持常见编码名（utf-8/utf-16le/be/utf-32/latin1 等），
   自动识别 UTF-8/16/32 BOM；`--search-zip` 原生支持 gzip/xz/lz4/brotli（dlopen
   运行时库，缺失时回退外部命令），bzip2/zstd 通过系统命令解压。
-- `--generate` 输出 mtgrep 自身的 man/补全文本，不保证与 rg 字节一致。
+- `--generate=man|complete-*` 输出 mtgrep 自身的完整 man page 与补全脚本，内容
+  与安装文件逐字节一致（不保证与 rg 字节一致）。
+- 其余极端边界与已知差距见 `TODO.md`；未实现/非法选项统一报错退出 2。
 
 ## 测试与基准
 
 ```bash
-# 单元 + fuzz + 与 grep/rg 的差分/边界/并发/信号/EPIPE 集成测试
+# 单元 + fuzz + 与 grep/rg 的差分/边界/并发/信号/EPIPE 集成测试 + 发布面检查
 ctest --test-dir build --output-on-failure
+# release 测试会校验 man page 覆盖全部 135 个长选项且 --generate 与安装文件一致
 
 # 基准：grep、rg、mtgrep grep 模式、mtgrep ripgrep 模式四项同表对比，
 # 线程阶梯 1,2,4,8,...,逻辑核心数，含输出集合/退出码校验
@@ -180,6 +188,12 @@ python3 bench/bench.py --quick --rg /path/to/rg
 python3 bench/bench.py                 # 完整数据集与完整线程阶梯
 python3 bench/bench.py --quick --enforce-targets
 python3 bench/bench.py --quick --profile   # strace syscall 统计（可用时）
+python3 bench/bench.py --quick --rg /path/to/rg \
+  --output bench/baseline_quick.json       # 归档 quick JSON 基线
+python3 bench/bench.py --rg /path/to/rg \
+  --output bench/baseline_full.json         # 归档 full JSON 基线
+python3 bench/bench.py --quick --rg /path/to/rg \
+  --baseline bench/baseline_quick.json --regression-threshold 0.20
 ```
 
 基准说明见 [bench/README.md](bench/README.md)。

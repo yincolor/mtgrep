@@ -7,7 +7,7 @@
 3. `mtgrep` 默认 grep 模式（递归时自动映射 `-r`）
 4. `mtgrep --mode ripgrep`（同样仅在传入 `--rg PATH` 时参与比较）
 
-## 数据集（固定种子 20251219）
+## 数据集（固定种子 20251221）
 
 - `small-tree`：多目录小文件树，含 `.gitignore`、`.git`、隐藏文件和
   `node_modules` 忽略场景，约 30% 文件命中。quick=2000 文件，完整=20000。
@@ -47,7 +47,9 @@
 
 ## 运行方式
 
-测试结果直接打印到终端，不写入 JSON 文件。
+结果表与 speedup 摘要打印到终端；`--output PATH` 可同时写出完整 JSON 报告
+（schema_version、运行环境、线程阶梯、全部结果、输出校验与 speedup），用于
+归档或机器回归比较。
 
 ```bash
 # 快速基准（未传 --rg 时只比较 grep 与 mtgrep grep 模式）
@@ -58,7 +60,20 @@ python3 bench/bench.py --quick --rg /path/to/rg
 
 # 完整数据/线程阶梯与扩展 rusage 指标
 python3 bench/bench.py --metrics
+
+# 归档基线与回归检查（默认允许中位数变慢 20%，忽略 <2ms 的极小项）
+python3 bench/bench.py --quick --rg /path/to/rg \
+  --output bench/baseline_quick.json
+python3 bench/bench.py --rg /path/to/rg \
+  --output bench/baseline_full.json
+python3 bench/bench.py --quick --rg /path/to/rg \
+  --baseline bench/baseline_quick.json --regression-threshold 0.20
 ```
+
+归档基线位于 `bench/baseline_quick.json`（quick 数据集/矩阵）与
+`bench/baseline_full.json`（完整数据集与完整线程阶梯）；报告记录 `cpus` 与
+`ladder`，回归检查应在同一台机器/同一线程阶梯上进行，或按需放宽
+`--regression-threshold`。
 
 ## 其他选项
 
@@ -67,5 +82,8 @@ python3 bench/bench.py --metrics
 - `--profile`：对代表性 workload 用 `strace -c -f` 统计 syscall（`strace`
   不可用时跳过并提示）。
 - `--metrics`：在终端结果表中额外打印 maxrss(KB)、page faults、context switches、user/sys 时间(ms)。终端时间列默认统一使用毫秒。
+- `--output PATH`：写出完整 JSON 报告（默认只打印终端表格）。
+- `--baseline PATH`：与归档 JSON 比较中位数，超过 `--regression-threshold`
+  （默认 0.20 即 +20%）则退出 1；缺失的配置跳过，基线 `<2ms` 的项不参与。
 - `--datasets`、`--workloads`、`--threads`、`--runs`、`--warmups` 可缩小或
   定制测试矩阵。

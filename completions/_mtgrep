@@ -1,0 +1,143 @@
+#compdef mtgrep
+
+_mtgrep() {
+    _arguments -s \
+        '--after-context[mtgrep option]:arg:' \
+        '--auto-hybrid-regex[mtgrep option]' \
+        '--basic-regexp[mtgrep option]' \
+        '--before-context[mtgrep option]:arg:' \
+        '--binary[mtgrep option]' \
+        '--binary-files[binary file handling]:type:(binary text without-match)' \
+        '--block-buffered[mtgrep option]' \
+        '--byte-offset[mtgrep option]' \
+        '--case-sensitive[mtgrep option]' \
+        '--color[colorize output]:when:(never auto always)' \
+        '--colors[mtgrep option]:arg:' \
+        '--colour[colorize output]:when:(never auto always)' \
+        '--column[mtgrep option]' \
+        '--context[mtgrep option]:arg:' \
+        '--context-separator[mtgrep option]:arg:' \
+        '--count[mtgrep option]' \
+        '--count-matches[mtgrep option]' \
+        '--crlf[mtgrep option]' \
+        '--debug[mtgrep option]' \
+        '--dereference-recursive[mtgrep option]' \
+        '--devices[device action]:action:(read skip recurse)' \
+        '--dfa-size-limit[mtgrep option]:arg:' \
+        '--directories[directory action]:action:(read skip recurse)' \
+        '--encoding[mtgrep option]:arg:' \
+        '--engine[regex engine]:engine:(default auto pcre2)' \
+        '--exclude[mtgrep option]:arg:' \
+        '--exclude-dir[mtgrep option]:arg:' \
+        '--exclude-from[mtgrep option]:arg:' \
+        '--extended-regexp[mtgrep option]' \
+        '--field-context-separator[mtgrep option]:arg:' \
+        '--field-match-separator[mtgrep option]:arg:' \
+        '--file[mtgrep option]:arg:' \
+        '--files[mtgrep option]' \
+        '--files-with-matches[mtgrep option]' \
+        '--files-without-match[mtgrep option]' \
+        '--fixed-strings[mtgrep option]' \
+        '--follow[mtgrep option]' \
+        '--generate[generate man page or completion]:kind:(man complete-bash complete-zsh complete-fish)' \
+        '--glob[mtgrep option]:arg:' \
+        '--glob-case-insensitive[mtgrep option]' \
+        '--glob-not[mtgrep option]:arg:' \
+        '--group-separator[mtgrep option]:arg:' \
+        '--heading[mtgrep option]' \
+        '--help[mtgrep option]' \
+        '--hidden[mtgrep option]' \
+        '--hostname-bin[mtgrep option]:arg:' \
+        '--hyperlink-format[mtgrep option]:arg:' \
+        '--iglob[mtgrep option]:arg:' \
+        '--ignore-case[mtgrep option]' \
+        '--ignore-file[mtgrep option]:arg:' \
+        '--ignore-file-case-insensitive[mtgrep option]' \
+        '--in[mtgrep option]:arg:' \
+        '--in0[mtgrep option]:arg:' \
+        '--include[mtgrep option]' \
+        '--include-zero[mtgrep option]' \
+        '--initial-tab[mtgrep option]' \
+        '--invert-match[mtgrep option]' \
+        '--json[mtgrep option]' \
+        '--label[mtgrep option]:arg:' \
+        '--line-buffered[mtgrep option]' \
+        '--line-number[mtgrep option]' \
+        '--line-regexp[mtgrep option]' \
+        '--max-bytes[mtgrep option]:arg:' \
+        '--max-columns[mtgrep option]:arg:' \
+        '--max-columns-preview[mtgrep option]' \
+        '--max-count[mtgrep option]:arg:' \
+        '--max-depth[mtgrep option]:arg:' \
+        '--max-filesize[mtgrep option]:arg:' \
+        '--mmap[mtgrep option]' \
+        '--mode[select external mode]:mode:(grep ripgrep)' \
+        '--multiline[mtgrep option]' \
+        '--multiline-dotall[mtgrep option]' \
+        '--no-config[mtgrep option]' \
+        '--no-context-separator[mtgrep option]' \
+        '--no-crlf[mtgrep option]' \
+        '--no-filename[mtgrep option]' \
+        '--no-group-separator[mtgrep option]' \
+        '--no-heading[mtgrep option]' \
+        '--no-ignore[mtgrep option]' \
+        '--no-ignore-case[mtgrep option]' \
+        '--no-ignore-dot[mtgrep option]' \
+        '--no-ignore-exclude[mtgrep option]' \
+        '--no-ignore-files[mtgrep option]' \
+        '--no-ignore-global[mtgrep option]' \
+        '--no-ignore-messages[mtgrep option]' \
+        '--no-ignore-parent[mtgrep option]' \
+        '--no-ignore-vcs[mtgrep option]' \
+        '--no-line-number[mtgrep option]' \
+        '--no-messages[mtgrep option]' \
+        '--no-mmap[mtgrep option]' \
+        '--no-multiline[mtgrep option]' \
+        '--no-pcre2-unicode[mtgrep option]' \
+        '--no-pre[mtgrep option]' \
+        '--no-require-git[mtgrep option]' \
+        '--no-unicode[mtgrep option]' \
+        '--null[mtgrep option]' \
+        '--null-data[mtgrep option]' \
+        '--one-file-system[mtgrep option]' \
+        '--only-matching[mtgrep option]' \
+        '--passthru[mtgrep option]' \
+        '--path-separator[mtgrep option]:arg:' \
+        '--pcre2[mtgrep option]' \
+        '--pcre2-version[mtgrep option]' \
+        '--perl-regexp[mtgrep option]' \
+        '--pre[mtgrep option]:arg:' \
+        '--pre-glob[mtgrep option]:arg:' \
+        '--pretty[mtgrep option]' \
+        '--quiet[mtgrep option]' \
+        '--recursive[mtgrep option]' \
+        '--regex-size-limit[mtgrep option]:arg:' \
+        '--regexp[mtgrep option]:arg:' \
+        '--replace[mtgrep option]:arg:' \
+        '--search-zip[mtgrep option]' \
+        '--silent[mtgrep option]' \
+        '--smart-case[mtgrep option]' \
+        '--sort[sort order]:key:(path modified accessed created none)' \
+        '--sort-files[mtgrep option]' \
+        '--sortr[sort order]:key:(path modified accessed created none)' \
+        '--stats[mtgrep option]' \
+        '--stop-on-nonmatch[mtgrep option]' \
+        '--text[mtgrep option]' \
+        '--threads[mtgrep option]:arg:' \
+        '--trace[mtgrep option]' \
+        '--trim[mtgrep option]' \
+        '--type[mtgrep option]:arg:' \
+        '--type-add[mtgrep option]:arg:' \
+        '--type-clear[mtgrep option]:arg:' \
+        '--type-list[mtgrep option]' \
+        '--type-not[mtgrep option]:arg:' \
+        '--unicode[mtgrep option]' \
+        '--unrestricted[mtgrep option]' \
+        '--version[mtgrep option]' \
+        '--vimgrep[mtgrep option]' \
+        '--with-filename[mtgrep option]' \
+        '--word-regexp[mtgrep option]' \
+        '*:file:_files'
+}
+
+_mtgrep "$@"

@@ -1,0 +1,12 @@
+build/
+build-*/
+*.o
+*.a
+*.so
+*.pyc
+__pycache__/
+.cache/
+scan-reports/
+bench/*.json.tmp
+tmp/
+dist/

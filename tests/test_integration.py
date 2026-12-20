@@ -1898,8 +1898,9 @@ def main():
     global M, RG, GREP
     ap = argparse.ArgumentParser()
     ap.add_argument("--mtgrep", default="build/mtgrep")
-    ap.add_argument("--rg", default="/opt/code/C/tools/ripgrep/rg")
-    ap.add_argument("--grep", default="/usr/bin/grep")
+    ap.add_argument("--rg", default=shutil.which("rg") or
+                    "/opt/code/C/tools/ripgrep/rg")
+    ap.add_argument("--grep", default=shutil.which("grep") or "/usr/bin/grep")
     args = ap.parse_args()
     M = os.path.abspath(args.mtgrep)
     RG = os.path.abspath(args.rg)

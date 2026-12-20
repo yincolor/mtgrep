@@ -4,45 +4,17 @@
 #include <string.h>
 #include <errno.h>
 
+#include "mtgrep_embedded.h"
+
 static void print_generate(const char *kind) {
     if (strcmp(kind, "man") == 0) {
-        fputs(
-            ".TH MTGREP 1 \"2025-12\" \"mtgrep " MTGREP_VERSION "\" \"User Commands\"\n"
-            ".SH NAME\n"
-            "mtgrep \\- multi-threaded grep with grep and ripgrep compatible modes\n"
-            ".SH SYNOPSIS\n"
-            ".B mtgrep\n"
-            "[OPTION]... PATTERN [PATH]...\n"
-            ".SH DESCRIPTION\n"
-            ".B mtgrep\n"
-            "searches text in files and directories using one shared multi-threaded\n"
-            "pipeline.  The default mode follows GNU grep conventions; use\n"
-            ".B \\-\\-mode=ripgrep\n"
-            "for ripgrep conventions.\n"
-            ".SH SEE ALSO\n"
-            ".BR grep (1),\n"
-            ".BR rg (1)\n",
-            stdout);
+        fputs(MTGREP_MAN_PAGE, stdout);
     } else if (strcmp(kind, "complete-bash") == 0) {
-        fputs("_mtgrep() {\n"
-              "  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
-              "  COMPREPLY=( $(compgen -W \"--mode --hidden --no-ignore --files "
-              "--type --glob --color --help --version\" -- \"$cur\") )\n"
-              "}\n"
-              "complete -F _mtgrep mtgrep\n", stdout);
+        fputs(MTGREP_COMPLETION_BASH, stdout);
     } else if (strcmp(kind, "complete-zsh") == 0) {
-        fputs("#compdef mtgrep\n"
-              "_arguments '*:file:_files' "
-              "'--mode[grep or ripgrep mode]:mode:(grep ripgrep)' "
-              "'--hidden[search hidden files]' '--no-ignore[disable ignore files]' "
-              "'*--glob[glob filter]:glob:' '--color[color mode]:when:(never auto always)'\n",
-              stdout);
+        fputs(MTGREP_COMPLETION_ZSH, stdout);
     } else if (strcmp(kind, "complete-fish") == 0) {
-        fputs("complete -c mtgrep -l mode -xa 'grep ripgrep'\n"
-              "complete -c mtgrep -l hidden\n"
-              "complete -c mtgrep -l no-ignore\n"
-              "complete -c mtgrep -l glob -r\n"
-              "complete -c mtgrep -l color -xa 'never auto always'\n", stdout);
+        fputs(MTGREP_COMPLETION_FISH, stdout);
     }
 }
 
