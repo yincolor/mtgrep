@@ -34,7 +34,7 @@ struct mt_once {
     INIT_ONCE impl;
 };
 
-#define MT_ONCE_INIT { INIT_ONCE_STATIC_INIT }
+#define MT_ONCE_INIT INIT_ONCE_STATIC_INIT
 
 #else
 

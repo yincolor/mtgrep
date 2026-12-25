@@ -26,6 +26,16 @@ if(MTGREP_USE_SYSTEM_DEPS)
 else()
     set(MT_BUNDLED_DEPS ON)
 
+    # Dependencies must not register their own tests/examples into our CTest
+    # suite.  Save the user's BUILD_TESTING value and restore it below.
+    if(DEFINED BUILD_TESTING)
+        set(_MT_BUILD_TESTING_SAVED "${BUILD_TESTING}")
+    else()
+        set(_MT_BUILD_TESTING_SAVED "ON")
+    endif()
+    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    set(BUILD_TESTING OFF)
+
     if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.28")
         set(MT_FC_EXCLUDE EXCLUDE_FROM_ALL)
     else()
@@ -54,6 +64,7 @@ else()
         ${MT_FC_EXCLUDE})
 
     # ---- zlib (gzread/gzclose only) ----
+    set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(ZLIB_BUILD_TESTING OFF CACHE BOOL "" FORCE)
     set(ZLIB_BUILD_SHARED  OFF CACHE BOOL "" FORCE)
     set(ZLIB_BUILD_STATIC  ON  CACHE BOOL "" FORCE)
@@ -93,6 +104,11 @@ else()
                              EXCLUDE_FROM_ALL)
         endforeach()
     endif()
+
+    # Restore for mtgrep's own tests (include(CTest) happens later).
+    set(BUILD_TESTING "${_MT_BUILD_TESTING_SAVED}" CACHE BOOL "Build tests" FORCE)
+    set(BUILD_TESTING "${_MT_BUILD_TESTING_SAVED}")
+    unset(_MT_BUILD_TESTING_SAVED)
 
     # Target names differ slightly between releases / build modes.
     if(TARGET PCRE2::8BIT)

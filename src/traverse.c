@@ -1014,7 +1014,7 @@ static int sort_compare(const void *pa, const void *pb) {
         bool okb = mt_stat_path(b->fs_path, &sb) == 0;
         int64_t ta = 0, tb = 0;
         if (oka && okb) {
-            struct timespec xa = sa.st_mtim, xb = sb.st_mtim;
+            mt_timespec xa = sa.st_mtim, xb = sb.st_mtim;
             if (opt->sort_mode == MT_SORT_ACCESSED) {
                 xa = sa.st_atim;
                 xb = sb.st_atim;

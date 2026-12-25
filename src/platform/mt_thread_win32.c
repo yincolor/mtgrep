@@ -1,6 +1,7 @@
 #include "mt_thread.h"
 
 #include <process.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 void mt_mutex_init(mt_mutex_t *m) {

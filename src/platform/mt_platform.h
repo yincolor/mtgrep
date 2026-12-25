@@ -36,6 +36,9 @@ typedef intptr_t ssize_t;
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
+#ifndef SIZE_MAX
+#define SIZE_MAX ((size_t)-1)
+#endif
 
 #ifndef EINTR
 #define EINTR 4
@@ -98,13 +101,12 @@ typedef intptr_t ssize_t;
 #define E2BIG 7
 #endif
 
-#if defined(_MSC_VER) && !defined(_TIMESPEC_DEFINED)
-struct timespec {
+/* Portable timestamp type: aliases struct timespec on POSIX and avoids
+ * clashing with MSVC's own struct timespec definition on Windows. */
+typedef struct mt_timespec {
     time_t tv_sec;
     long tv_nsec;
-};
-#define _TIMESPEC_DEFINED 1
-#endif
+} mt_timespec;
 
 /* Portable stat structure matching the fields used by mtgrep. */
 struct mt_stat {
@@ -113,9 +115,9 @@ struct mt_stat {
     uint64_t st_dev;
     uint64_t st_ino;
     uint32_t st_nlink;
-    struct timespec st_atim;
-    struct timespec st_mtim;
-    struct timespec st_ctim;
+    mt_timespec st_atim;
+    mt_timespec st_mtim;
+    mt_timespec st_ctim;
 };
 
 /* Use mt_stat instead of the CRT struct stat (which lacks st_mtim etc.). */
@@ -191,7 +193,7 @@ struct mt_dirent64 {
     int64_t d_off;
     unsigned short d_reclen;
     unsigned char d_type;
-    char d_name[];
+    char d_name[1];
 };
 
 /* MSVC-compatible string/stdio shims. */
@@ -257,12 +259,14 @@ static inline void *mt_memrchr(const void *s, int c, size_t n) {
 #define O_DIRECTORY 0
 #endif
 
+typedef struct timespec mt_timespec;
+
 struct mt_dirent64 {
     uint64_t d_ino;
     int64_t d_off;
     unsigned short d_reclen;
     unsigned char d_type;
-    char d_name[];
+    char d_name[1];
 };
 
 #define mt_open_fd open

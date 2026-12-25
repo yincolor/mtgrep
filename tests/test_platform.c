@@ -9,7 +9,20 @@
 
 #ifdef _WIN32
 #include <process.h>
-static int make_dir(const char *p) { return _mkdir(p); }
+static int make_dir(const char *p) {
+    size_t n = strlen(p);
+    char *tmp = (char *)malloc(n + 1);
+    if (!tmp)
+        return -1;
+    memcpy(tmp, p, n + 1);
+    for (char *q = tmp; *q; q++) {
+        if (*q == '/')
+            *q = '\\';
+    }
+    int rc = _mkdir(tmp);
+    free(tmp);
+    return rc;
+}
 static int remove_dir(const char *p) { return _rmdir(p); }
 static long test_pid(void) { return (long)_getpid(); }
 #else

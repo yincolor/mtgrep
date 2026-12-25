@@ -184,9 +184,7 @@ typedef intptr_t ssize_t;
 # define __nonnull(params)
 #endif
 #ifndef __restrict
-# if defined(_MSC_VER)
-#  define __restrict __restrict
-# else
+# if !defined(_MSC_VER)
 #  define __restrict restrict
 # endif
 #endif

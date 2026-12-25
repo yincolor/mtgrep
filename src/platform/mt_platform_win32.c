@@ -374,7 +374,7 @@ ssize_t mt_getline(char **lineptr, size_t *n, FILE *stream) {
     return (ssize_t)len;
 }
 
-static void timespec_from_filetime(const FILETIME *ft, struct timespec *ts) {
+static void timespec_from_filetime(const FILETIME *ft, mt_timespec *ts) {
     ULARGE_INTEGER u;
     u.LowPart = ft->dwLowDateTime;
     u.HighPart = ft->dwHighDateTime;
@@ -851,10 +851,16 @@ static bool wbuf_char(struct wbuf *b, wchar_t c) {
     return true;
 }
 
-static bool append_quoted_arg(struct wbuf *b, const char *arg) {
+static bool append_quoted_arg(struct wbuf *b, const char *arg, bool is_exe) {
     wchar_t *w = wide_from_utf8(arg);
     if (!w)
         return false;
+    if (is_exe) {
+        for (wchar_t *p = w; *p; p++) {
+            if (*p == L'/')
+                *p = L'\\';
+        }
+    }
     bool quote = *w == L'\0' || wcspbrk(w, L" \t\n\v\"") != NULL;
     bool ok = true;
     if (quote)
@@ -893,7 +899,7 @@ static bool build_cmdline(const char *const *argv, struct wbuf *b) {
     for (size_t i = 0; argv[i]; i++) {
         if (i > 0 && !wbuf_char(b, L' '))
             return false;
-        if (!append_quoted_arg(b, argv[i]))
+        if (!append_quoted_arg(b, argv[i], i == 0))
             return false;
     }
     return b->p != NULL;
