@@ -1,0 +1,3 @@
+# Keep source/docs/completions line endings stable across platforms so
+# --generate output and installed files stay byte-identical.
+* text=auto eol=lf

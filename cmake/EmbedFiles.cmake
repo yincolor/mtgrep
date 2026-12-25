@@ -10,7 +10,7 @@ function(mtgrep_embed_file var relpath)
     file(READ "${ROOT}/${relpath}" _content)
     string(REPLACE "\\" "\\\\" _content "${_content}")
     string(REPLACE "\"" "\\\"" _content "${_content}")
-    string(REPLACE "\r" "" _content "${_content}")
+    string(REPLACE "\r" "\\r" _content "${_content}")
     string(REPLACE "\n" "\\n\"\n\"" _content "${_content}")
     file(APPEND "${OUTPUT}"
         "static const char ${var}[] =\n\"${_content}\";\n")
