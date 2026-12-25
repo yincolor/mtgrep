@@ -146,6 +146,19 @@ target_link_libraries(mtgrep_deps INTERFACE
     ${MT_LZMA_TARGET}
     ${MT_ZLIB_TARGET})
 
+if(MT_BUNDLED_DEPS)
+    # liblzma's CMake target does not export its API include directory in the
+    # build tree, and zlib/pcre2 generated headers may live beside the source.
+    FetchContent_GetProperties(pcre2)
+    FetchContent_GetProperties(zlib)
+    FetchContent_GetProperties(xz)
+    target_include_directories(mtgrep_deps INTERFACE
+        "${pcre2_SOURCE_DIR}/src"
+        "${zlib_SOURCE_DIR}"
+        "${zlib_BINARY_DIR}"
+        "${xz_SOURCE_DIR}/src/liblzma/api")
+endif()
+
 if(MT_BUNDLED_DEPS AND WIN32)
     # Bundled PCRE2 is static; avoid dllimport decorations in pcre2.h.
     target_compile_definitions(mtgrep_deps INTERFACE PCRE2_STATIC)

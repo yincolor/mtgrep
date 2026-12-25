@@ -226,6 +226,14 @@ static inline void *mt_memrchr(const void *s, int c, size_t n) {
 }
 #define memrchr mt_memrchr
 
+static inline size_t mt_strnlen(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n && s[i] != '\0')
+        i++;
+    return i;
+}
+#define strnlen mt_strnlen
+
 #else /* POSIX */
 
 #include <unistd.h>

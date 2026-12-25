@@ -681,7 +681,6 @@ static const struct urange ur_L[] = {
     {0x30000, 0x3134A},
     {0x31350, 0x323AF},
 };
-static const size_t ur_L_len = sizeof(ur_L)/sizeof(ur_L[0]);
 
 static const struct urange ur_Lu[] = {
     {0x41, 0x5A},
@@ -1336,7 +1335,6 @@ static const struct urange ur_Lu[] = {
     {0x1D7CA, 0x1D7CA},
     {0x1E900, 0x1E921},
 };
-static const size_t ur_Lu_len = sizeof(ur_Lu)/sizeof(ur_Lu[0]);
 
 static const struct urange ur_Ll[] = {
     {0x61, 0x7A},
@@ -2002,7 +2000,6 @@ static const struct urange ur_Ll[] = {
     {0x1DF25, 0x1DF2A},
     {0x1E922, 0x1E943},
 };
-static const size_t ur_Ll_len = sizeof(ur_Ll)/sizeof(ur_Ll[0]);
 
 static const struct urange ur_Lt[] = {
     {0x1C5, 0x1C5},
@@ -2016,7 +2013,6 @@ static const struct urange ur_Lt[] = {
     {0x1FCC, 0x1FCC},
     {0x1FFC, 0x1FFC},
 };
-static const size_t ur_Lt_len = sizeof(ur_Lt)/sizeof(ur_Lt[0]);
 
 static const struct urange ur_Lm[] = {
     {0x2B0, 0x2C1},
@@ -2095,7 +2091,6 @@ static const struct urange ur_Lm[] = {
     {0x1E4EB, 0x1E4EB},
     {0x1E94B, 0x1E94B},
 };
-static const size_t ur_Lm_len = sizeof(ur_Lm)/sizeof(ur_Lm[0]);
 
 static const struct urange ur_Lo[] = {
     {0xAA, 0xAA},
@@ -2627,7 +2622,6 @@ static const struct urange ur_Lo[] = {
     {0x30000, 0x3134A},
     {0x31350, 0x323AF},
 };
-static const size_t ur_Lo_len = sizeof(ur_Lo)/sizeof(ur_Lo[0]);
 
 static const struct urange ur_M[] = {
     {0x300, 0x36F},
@@ -2952,7 +2946,6 @@ static const struct urange ur_M[] = {
     {0x1E944, 0x1E94A},
     {0xE0100, 0xE01EF},
 };
-static const size_t ur_M_len = sizeof(ur_M)/sizeof(ur_M[0]);
 
 static const struct urange ur_Mn[] = {
     {0x300, 0x36F},
@@ -3313,7 +3306,6 @@ static const struct urange ur_Mn[] = {
     {0x1E944, 0x1E94A},
     {0xE0100, 0xE01EF},
 };
-static const size_t ur_Mn_len = sizeof(ur_Mn)/sizeof(ur_Mn[0]);
 
 static const struct urange ur_Mc[] = {
     {0x903, 0x903},
@@ -3507,7 +3499,6 @@ static const struct urange ur_Mc[] = {
     {0x1D165, 0x1D166},
     {0x1D16D, 0x1D172},
 };
-static const size_t ur_Mc_len = sizeof(ur_Mc)/sizeof(ur_Mc[0]);
 
 static const struct urange ur_Me[] = {
     {0x488, 0x489},
@@ -3516,7 +3507,6 @@ static const struct urange ur_Me[] = {
     {0x20E2, 0x20E4},
     {0xA670, 0xA672},
 };
-static const size_t ur_Me_len = sizeof(ur_Me)/sizeof(ur_Me[0]);
 
 static const struct urange ur_N[] = {
     {0x30, 0x39},
@@ -3664,7 +3654,6 @@ static const struct urange ur_N[] = {
     {0x1F100, 0x1F10C},
     {0x1FBF0, 0x1FBF9},
 };
-static const size_t ur_N_len = sizeof(ur_N)/sizeof(ur_N[0]);
 
 static const struct urange ur_Nd[] = {
     {0x30, 0x39},
@@ -3739,7 +3728,6 @@ static const struct urange ur_Nd[] = {
     {0x1E950, 0x1E959},
     {0x1FBF0, 0x1FBF9},
 };
-static const size_t ur_Nd_len = sizeof(ur_Nd)/sizeof(ur_Nd[0]);
 
 static const struct urange ur_Nl[] = {
     {0x16EE, 0x16F0},
@@ -3755,7 +3743,6 @@ static const struct urange ur_Nl[] = {
     {0x103D1, 0x103D5},
     {0x12400, 0x1246E},
 };
-static const size_t ur_Nl_len = sizeof(ur_Nl)/sizeof(ur_Nl[0]);
 
 static const struct urange ur_No[] = {
     {0xB2, 0xB3},
@@ -3831,7 +3818,6 @@ static const struct urange ur_No[] = {
     {0x1ED2F, 0x1ED3D},
     {0x1F100, 0x1F10C},
 };
-static const size_t ur_No_len = sizeof(ur_No)/sizeof(ur_No[0]);
 
 static const struct urange ur_P[] = {
     {0x21, 0x23},
@@ -4033,7 +4019,6 @@ static const struct urange ur_P[] = {
     {0x1E5FF, 0x1E5FF},
     {0x1E95E, 0x1E95F},
 };
-static const size_t ur_P_len = sizeof(ur_P)/sizeof(ur_P[0]);
 
 static const struct urange ur_Pc[] = {
     {0x5F, 0x5F},
@@ -4043,7 +4028,6 @@ static const struct urange ur_Pc[] = {
     {0xFE4D, 0xFE4F},
     {0xFF3F, 0xFF3F},
 };
-static const size_t ur_Pc_len = sizeof(ur_Pc)/sizeof(ur_Pc[0]);
 
 static const struct urange ur_Pd[] = {
     {0x2D, 0x2D},
@@ -4067,7 +4051,6 @@ static const struct urange ur_Pd[] = {
     {0x10D6E, 0x10D6E},
     {0x10EAD, 0x10EAD},
 };
-static const size_t ur_Pd_len = sizeof(ur_Pd)/sizeof(ur_Pd[0]);
 
 static const struct urange ur_Ps[] = {
     {0x28, 0x28},
@@ -4150,7 +4133,6 @@ static const struct urange ur_Ps[] = {
     {0xFF5F, 0xFF5F},
     {0xFF62, 0xFF62},
 };
-static const size_t ur_Ps_len = sizeof(ur_Ps)/sizeof(ur_Ps[0]);
 
 static const struct urange ur_Pe[] = {
     {0x29, 0x29},
@@ -4230,7 +4212,6 @@ static const struct urange ur_Pe[] = {
     {0xFF60, 0xFF60},
     {0xFF63, 0xFF63},
 };
-static const size_t ur_Pe_len = sizeof(ur_Pe)/sizeof(ur_Pe[0]);
 
 static const struct urange ur_Pi[] = {
     {0xAB, 0xAB},
@@ -4245,7 +4226,6 @@ static const struct urange ur_Pi[] = {
     {0x2E1C, 0x2E1C},
     {0x2E20, 0x2E20},
 };
-static const size_t ur_Pi_len = sizeof(ur_Pi)/sizeof(ur_Pi[0]);
 
 static const struct urange ur_Pf[] = {
     {0xBB, 0xBB},
@@ -4259,7 +4239,6 @@ static const struct urange ur_Pf[] = {
     {0x2E1D, 0x2E1D},
     {0x2E21, 0x2E21},
 };
-static const size_t ur_Pf_len = sizeof(ur_Pf)/sizeof(ur_Pf[0]);
 
 static const struct urange ur_Po[] = {
     {0x21, 0x23},
@@ -4456,7 +4435,6 @@ static const struct urange ur_Po[] = {
     {0x1E5FF, 0x1E5FF},
     {0x1E95E, 0x1E95F},
 };
-static const size_t ur_Po_len = sizeof(ur_Po)/sizeof(ur_Po[0]);
 
 static const struct urange ur_S[] = {
     {0x24, 0x24},
@@ -4696,7 +4674,6 @@ static const struct urange ur_S[] = {
     {0x1FB00, 0x1FB92},
     {0x1FB94, 0x1FBEF},
 };
-static const size_t ur_S_len = sizeof(ur_S)/sizeof(ur_S[0]);
 
 static const struct urange ur_Sm[] = {
     {0x2B, 0x2B},
@@ -4765,7 +4742,6 @@ static const struct urange ur_Sm[] = {
     {0x1D7C3, 0x1D7C3},
     {0x1EEF0, 0x1EEF1},
 };
-static const size_t ur_Sm_len = sizeof(ur_Sm)/sizeof(ur_Sm[0]);
 
 static const struct urange ur_Sc[] = {
     {0x24, 0x24},
@@ -4790,7 +4766,6 @@ static const struct urange ur_Sc[] = {
     {0x1E2FF, 0x1E2FF},
     {0x1ECB0, 0x1ECB0},
 };
-static const size_t ur_Sc_len = sizeof(ur_Sc)/sizeof(ur_Sc[0]);
 
 static const struct urange ur_Sk[] = {
     {0x5E, 0x5E},
@@ -4825,7 +4800,6 @@ static const struct urange ur_Sk[] = {
     {0xFFE3, 0xFFE3},
     {0x1F3FB, 0x1F3FF},
 };
-static const size_t ur_Sk_len = sizeof(ur_Sk)/sizeof(ur_Sk[0]);
 
 static const struct urange ur_So[] = {
     {0xA6, 0xA6},
@@ -5016,7 +4990,6 @@ static const struct urange ur_So[] = {
     {0x1FB00, 0x1FB92},
     {0x1FB94, 0x1FBEF},
 };
-static const size_t ur_So_len = sizeof(ur_So)/sizeof(ur_So[0]);
 
 static const struct urange ur_Z[] = {
     {0x20, 0x20},
@@ -5028,7 +5001,6 @@ static const struct urange ur_Z[] = {
     {0x205F, 0x205F},
     {0x3000, 0x3000},
 };
-static const size_t ur_Z_len = sizeof(ur_Z)/sizeof(ur_Z[0]);
 
 static const struct urange ur_Zs[] = {
     {0x20, 0x20},
@@ -5039,17 +5011,14 @@ static const struct urange ur_Zs[] = {
     {0x205F, 0x205F},
     {0x3000, 0x3000},
 };
-static const size_t ur_Zs_len = sizeof(ur_Zs)/sizeof(ur_Zs[0]);
 
 static const struct urange ur_Zl[] = {
     {0x2028, 0x2028},
 };
-static const size_t ur_Zl_len = sizeof(ur_Zl)/sizeof(ur_Zl[0]);
 
 static const struct urange ur_Zp[] = {
     {0x2029, 0x2029},
 };
-static const size_t ur_Zp_len = sizeof(ur_Zp)/sizeof(ur_Zp[0]);
 
 static const struct urange ur_C[] = {
     {0x0, 0x1F},
@@ -5789,13 +5758,11 @@ static const struct urange ur_C[] = {
     {0x323B0, 0xE00FF},
     {0xE01F0, 0x10FFFF},
 };
-static const size_t ur_C_len = sizeof(ur_C)/sizeof(ur_C[0]);
 
 static const struct urange ur_Cc[] = {
     {0x0, 0x1F},
     {0x7F, 0x9F},
 };
-static const size_t ur_Cc_len = sizeof(ur_Cc)/sizeof(ur_Cc[0]);
 
 static const struct urange ur_Cf[] = {
     {0xAD, 0xAD},
@@ -5820,19 +5787,16 @@ static const struct urange ur_Cf[] = {
     {0xE0001, 0xE0001},
     {0xE0020, 0xE007F},
 };
-static const size_t ur_Cf_len = sizeof(ur_Cf)/sizeof(ur_Cf[0]);
 
 static const struct urange ur_Cs[] = {
     {0xD800, 0xDFFF},
 };
-static const size_t ur_Cs_len = sizeof(ur_Cs)/sizeof(ur_Cs[0]);
 
 static const struct urange ur_Co[] = {
     {0xE000, 0xF8FF},
     {0xF0000, 0xFFFFD},
     {0x100000, 0x10FFFD},
 };
-static const size_t ur_Co_len = sizeof(ur_Co)/sizeof(ur_Co[0]);
 
 static const struct urange ur_WORD[] = {
     {0x30, 0x39},
@@ -7366,42 +7330,42 @@ static const struct urange *const cat_tables[] = {
     ur_Co,
 };
 static const size_t cat_lens[] = {
-    ur_L_len,
-    ur_Lu_len,
-    ur_Ll_len,
-    ur_Lt_len,
-    ur_Lm_len,
-    ur_Lo_len,
-    ur_M_len,
-    ur_Mn_len,
-    ur_Mc_len,
-    ur_Me_len,
-    ur_N_len,
-    ur_Nd_len,
-    ur_Nl_len,
-    ur_No_len,
-    ur_P_len,
-    ur_Pc_len,
-    ur_Pd_len,
-    ur_Ps_len,
-    ur_Pe_len,
-    ur_Pi_len,
-    ur_Pf_len,
-    ur_Po_len,
-    ur_S_len,
-    ur_Sm_len,
-    ur_Sc_len,
-    ur_Sk_len,
-    ur_So_len,
-    ur_Z_len,
-    ur_Zs_len,
-    ur_Zl_len,
-    ur_Zp_len,
-    ur_C_len,
-    ur_Cc_len,
-    ur_Cf_len,
-    ur_Cs_len,
-    ur_Co_len,
+    sizeof(ur_L)/sizeof(ur_L[0]),
+    sizeof(ur_Lu)/sizeof(ur_Lu[0]),
+    sizeof(ur_Ll)/sizeof(ur_Ll[0]),
+    sizeof(ur_Lt)/sizeof(ur_Lt[0]),
+    sizeof(ur_Lm)/sizeof(ur_Lm[0]),
+    sizeof(ur_Lo)/sizeof(ur_Lo[0]),
+    sizeof(ur_M)/sizeof(ur_M[0]),
+    sizeof(ur_Mn)/sizeof(ur_Mn[0]),
+    sizeof(ur_Mc)/sizeof(ur_Mc[0]),
+    sizeof(ur_Me)/sizeof(ur_Me[0]),
+    sizeof(ur_N)/sizeof(ur_N[0]),
+    sizeof(ur_Nd)/sizeof(ur_Nd[0]),
+    sizeof(ur_Nl)/sizeof(ur_Nl[0]),
+    sizeof(ur_No)/sizeof(ur_No[0]),
+    sizeof(ur_P)/sizeof(ur_P[0]),
+    sizeof(ur_Pc)/sizeof(ur_Pc[0]),
+    sizeof(ur_Pd)/sizeof(ur_Pd[0]),
+    sizeof(ur_Ps)/sizeof(ur_Ps[0]),
+    sizeof(ur_Pe)/sizeof(ur_Pe[0]),
+    sizeof(ur_Pi)/sizeof(ur_Pi[0]),
+    sizeof(ur_Pf)/sizeof(ur_Pf[0]),
+    sizeof(ur_Po)/sizeof(ur_Po[0]),
+    sizeof(ur_S)/sizeof(ur_S[0]),
+    sizeof(ur_Sm)/sizeof(ur_Sm[0]),
+    sizeof(ur_Sc)/sizeof(ur_Sc[0]),
+    sizeof(ur_Sk)/sizeof(ur_Sk[0]),
+    sizeof(ur_So)/sizeof(ur_So[0]),
+    sizeof(ur_Z)/sizeof(ur_Z[0]),
+    sizeof(ur_Zs)/sizeof(ur_Zs[0]),
+    sizeof(ur_Zl)/sizeof(ur_Zl[0]),
+    sizeof(ur_Zp)/sizeof(ur_Zp[0]),
+    sizeof(ur_C)/sizeof(ur_C[0]),
+    sizeof(ur_Cc)/sizeof(ur_Cc[0]),
+    sizeof(ur_Cf)/sizeof(ur_Cf[0]),
+    sizeof(ur_Cs)/sizeof(ur_Cs[0]),
+    sizeof(ur_Co)/sizeof(ur_Co[0]),
 };
 
 static const struct uscript_range script_ranges[] = {

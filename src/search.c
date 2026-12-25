@@ -382,8 +382,8 @@ static void ensure_file_group(struct search_worker *w) {
         return;
     w->file_group_started = true;
     if (w->ctx->ctx_groups) {
-        int old = atomic_fetch_add_explicit(w->ctx->ctx_groups, 1,
-                                            memory_order_relaxed);
+        int old = (int)atomic_fetch_add_explicit(w->ctx->ctx_groups, 1,
+                                                  memory_order_relaxed);
         if (old > 0 && !w->ctx->opt->no_context_separator) {
             out_append_cstr(&w->out, w->ctx->out,
                             w->ctx->opt->context_separator ? w->ctx->opt->context_separator : "--");
@@ -414,8 +414,8 @@ static void emit_heading(struct search_worker *w, const char *path,
     if (w->heading_printed || !w->ctx->opt->print_filename)
         return;
     if (w->ctx->heading_groups) {
-        int old = atomic_fetch_add_explicit(w->ctx->heading_groups, 1,
-                                            memory_order_relaxed);
+        int old = (int)atomic_fetch_add_explicit(w->ctx->heading_groups, 1,
+                                                  memory_order_relaxed);
         if (old > 0)
             out_append(&w->out, ost, "\n", 1);
     }

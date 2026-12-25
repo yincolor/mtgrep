@@ -49,11 +49,11 @@ static void simd_init(void) {
 #endif
 
 static inline int simd_mode(void) {
-    int m = atomic_load_explicit(&g_simd_mode, memory_order_acquire);
+    int m = (int)atomic_load_explicit(&g_simd_mode, memory_order_acquire);
     if (MT_LIKELY(m != SIMD_AUTO))
         return m;
     mt_once_call(&g_simd_once, simd_init);
-    return atomic_load_explicit(&g_simd_mode, memory_order_acquire);
+    return (int)atomic_load_explicit(&g_simd_mode, memory_order_acquire);
 }
 
 const char *simd_simd_name(void) {

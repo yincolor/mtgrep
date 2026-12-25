@@ -642,6 +642,17 @@ extern int re_exec (const char *);
    Other compilers use __restrict, __restrict__, and _Restrict, and
    'configure' might #define 'restrict' to those words, so pick a
    different name.  */
+/* MSVC supports __restrict but not C99 array-bracket restrict syntax;
+ * leave these empty for MSVC to keep the public GNU regex prototypes valid. */
+#if defined(_MSC_VER) && !defined(__clang__)
+# ifndef _Restrict_
+#  define _Restrict_
+# endif
+# ifndef _Restrict_arr_
+#  define _Restrict_arr_
+# endif
+#endif
+
 #ifndef _Restrict_
 # if defined __restrict \
      || 2 < __GNUC__ + (95 <= __GNUC_MINOR__) \

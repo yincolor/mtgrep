@@ -203,8 +203,8 @@ struct ignore_set *ignore_set_ref(struct ignore_set *s) {
 
 void ignore_set_unref(struct ignore_set *s) {
     while (s) {
-        int old = atomic_fetch_sub_explicit(&s->refcount, 1,
-                                            memory_order_acq_rel);
+        int old = (int)atomic_fetch_sub_explicit(&s->refcount, 1,
+                                                 memory_order_acq_rel);
         if (old > 1)
             break;
         struct ignore_set *parent = s->parent;

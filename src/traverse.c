@@ -87,8 +87,8 @@ static struct id_node *id_node_ref(struct id_node *n) {
 
 static void id_node_unref(struct id_node *n) {
     while (n) {
-        int old = atomic_fetch_sub_explicit(&n->refcount, 1,
-                                            memory_order_acq_rel);
+        int old = (int)atomic_fetch_sub_explicit(&n->refcount, 1,
+                                                 memory_order_acq_rel);
         if (old > 1)
             break;
         struct id_node *parent = n->parent;
@@ -1482,7 +1482,8 @@ int traverse_run(struct options *opt) {
     if (!opt->files_mode)
         pattern_set_free(&tc.ps);
 
-    int sig = atomic_load_explicit(&mtgrep_signal_number, memory_order_relaxed);
+    int sig = (int)atomic_load_explicit(&mtgrep_signal_number,
+                                            memory_order_relaxed);
     if (sig != 0)
         return 128 + sig;
     if (atomic_load_explicit(&tc.had_error, memory_order_relaxed))
