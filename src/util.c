@@ -3,14 +3,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
-#include <unistd.h>
-#include <fcntl.h>
 #include <errno.h>
-#include <sched.h>
-#include <time.h>
 #include <locale.h>
+#ifndef _WIN32
 #include <langinfo.h>
-#include <strings.h>
+#endif
 
 static bool g_locale_ready;
 static bool g_locale_utf8;
@@ -21,9 +18,15 @@ void mt_locale_init(void) {
     g_locale_ready = true;
     if (!setlocale(LC_ALL, ""))
         setlocale(LC_ALL, "C");
+#ifdef _WIN32
+    /* Windows console/file APIs use UTF-8 in mtgrep; treat the active ANSI
+     * code page as UTF-8 only when it actually is. */
+    g_locale_utf8 = GetACP() == CP_UTF8;
+#else
     const char *cs = nl_langinfo(CODESET);
     g_locale_utf8 = cs && (strcasecmp(cs, "UTF-8") == 0 ||
                            strcasecmp(cs, "UTF8") == 0);
+#endif
 }
 
 bool mt_locale_utf8(void) {
@@ -41,133 +44,6 @@ bool mt_locale_collate_has_no_rules(void) {
            strcasecmp(nm, "C.UTF-8") == 0 ||
            strcasecmp(nm, "C.UTF8") == 0 ||
            strcasecmp(nm, "C.utf-8") == 0;
-}
-
-int mt_openat_retry(int dirfd, const char *path, int flags) {
-    for (int attempt = 0;; attempt++) {
-        int fd = openat(dirfd, path, flags);
-        if (fd >= 0 || (errno != EMFILE && errno != ENFILE) ||
-            attempt >= 500)
-            return fd;
-        struct timespec ts = {0, 1000000};
-        nanosleep(&ts, NULL);
-    }
-}
-
-int mt_open_path_retry(int dirfd, const char *path, int flags) {
-    if (!path) {
-        errno = EINVAL;
-        return -1;
-    }
-    size_t len = strlen(path);
-    if (len == 0) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (len < 4096)
-        return mt_openat_retry(dirfd, path, flags);
-
-    int cur;
-    bool owned = false;
-    const char *p = path;
-    if (*p == '/') {
-        int root_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
-#ifdef O_PATH
-        root_flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
-#endif
-        cur = mt_openat_retry(AT_FDCWD, "/", root_flags);
-        if (cur < 0)
-            return -1;
-        owned = true;
-        while (*p == '/')
-            p++;
-    } else {
-        cur = dirfd;
-    }
-    while (*p) {
-        const char *slash = strchr(p, '/');
-        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
-        bool last = slash == NULL;
-        if (clen > 0) {
-            char *comp = malloc(clen + 1);
-            if (!comp) {
-                int e = errno;
-                if (owned)
-                    close(cur);
-                errno = e;
-                return -1;
-            }
-            memcpy(comp, p, clen);
-            comp[clen] = '\0';
-            int f;
-            if (last) {
-                f = mt_openat_retry(cur, comp, flags);
-            } else {
-                int df = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
-#ifdef O_PATH
-                df = O_PATH | O_DIRECTORY | O_CLOEXEC;
-#endif
-                f = mt_openat_retry(cur, comp, df);
-            }
-            free(comp);
-            if (f < 0) {
-                int e = errno;
-                if (owned)
-                    close(cur);
-                errno = e;
-                return -1;
-            }
-            if (last) {
-                if (owned)
-                    close(cur);
-                return f;
-            }
-            if (owned)
-                close(cur);
-            cur = f;
-            owned = true;
-        }
-        if (!slash)
-            break;
-        p = slash + 1;
-        while (*p == '/')
-            p++;
-        if (*p == '\0') {
-            int f = mt_openat_retry(cur, ".", flags);
-            int e = errno;
-            if (owned)
-                close(cur);
-            errno = e;
-            return f;
-        }
-    }
-    if (owned)
-        close(cur);
-    errno = ENOENT;
-    return -1;
-}
-
-int mt_stat_path(const char *path, struct stat *st) {
-    if (!path || !st) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (strlen(path) < 4096)
-        return stat(path, st);
-    int flags = O_CLOEXEC;
-#ifdef O_PATH
-    flags |= O_PATH;
-#else
-    flags |= O_RDONLY | O_NOCTTY;
-#endif
-    int fd = mt_open_path_retry(AT_FDCWD, path, flags);
-    if (fd < 0)
-        return -1;
-    int rc = fstat(fd, st);
-    int e = errno;
-    close(fd);
-    errno = e;
-    return rc;
 }
 
 bool mt_utf8_decode(const char *s, size_t len, size_t pos, uint32_t *out) {
@@ -318,7 +194,7 @@ char *path_join(const char *a, const char *b) {
     if (!b || !*b)
         return xstrdup(a);
     size_t al = strlen(a);
-    while (al > 1 && a[al - 1] == '/')
+    while (al > 1 && (a[al - 1] == '/' || a[al - 1] == '\\'))
         al--;
     size_t bl = strlen(b);
     bool need_slash = !(al == 1 && a[0] == '/');
@@ -340,34 +216,20 @@ const char *path_basename(const char *path) {
     if (!path)
         return "";
     size_t n = strlen(path);
-    while (n > 1 && path[n - 1] == '/')
+    while (n > 1 && (path[n - 1] == '/' || path[n - 1] == '\\'))
         n--;
     const char *pidx = path + n;
-    while (pidx > path && pidx[-1] != '/')
+    while (pidx > path && pidx[-1] != '/' && pidx[-1] != '\\')
         pidx--;
     return pidx;
 }
 
 uint64_t now_monotonic_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    return mt_monotonic_ns();
 }
 
 int available_cpus(void) {
-#if defined(CPU_COUNT) && !defined(__CPPCHECK__)
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
-        int n = CPU_COUNT(&set);
-        if (n > 0)
-            return n;
-    }
-#endif
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    if (n > 0)
-        return (int)n;
-    return 1;
+    return mt_available_cpus();
 }
 
 bool parse_u64_str(const char *s, uint64_t *out) {
@@ -458,7 +320,24 @@ void strvec_free(struct strvec *sv) {
     memset(sv, 0, sizeof(*sv));
 }
 
+#ifdef _WIN32
+static char *lexical_abs_windows(const char *path) {
+    const char *src = (path && *path) ? path : ".";
+    char *full = _fullpath(NULL, src, 0);
+    if (!full)
+        return xstrdup(src);
+    for (char *p = full; *p; p++) {
+        if (*p == '\\')
+            *p = '/';
+    }
+    return full;
+}
+#endif
+
 char *lexical_abs(const char *path) {
+#ifdef _WIN32
+    return lexical_abs_windows(path);
+#else
     char *full;
     if (!path || !*path) {
         char *cwd = getcwd(NULL, 0);
@@ -515,4 +394,5 @@ char *lexical_abs(const char *path) {
     free(copy);
     free(full);
     return out;
+#endif
 }

@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.0.0
+
+### Added
+- Cross-platform portability layer:
+  - `src/platform/mt_platform.h` with POSIX and Win32 implementations
+    (`mt_platform_posix.c`, `mt_platform_win32.c`).
+  - Win32 filesystem layer: UTF-8/UTF-16 path conversion, long path prefixing,
+    synthetic directory handles for openat/fstatat/getdents semantics, custom
+    stat metadata, directory enumeration via `FindFirstFileW`.
+  - Process abstraction (`mt_spawn`, wait/terminate/free) using POSIX
+    fork/pipe/exec and Windows `CreateProcessW` with UTF-16 command-line quoting
+    and handle-inherited pipes; used by hostname, `--pre` and external
+    decompression paths.
+  - Win32 iconv-compatible implementation for UTF-8, Latin-1, CP1252,
+    UTF-16LE/BE/UTF-16, UTF-32LE/BE/UTF-32 and common Windows code pages.
+  - Windows thread/condition/once layer (`mt_thread_win32.c`) and MSVC atomic
+    fallback (`mt_atomic.h` using Interlocked intrinsics).
+- Bundled GNU regex fallback (`third_party/gnulib_regex`) for platforms without
+  libc GNU regex API; `MTGREP_FORCE_VENDORED_REGEX=ON` can force it on Linux.
+- CMake FetchContent dependency management: PCRE2 10.44 (8-bit + JIT), zlib
+  1.3.1, xz/liblzma 5.6.3 statically by default; `MTGREP_USE_SYSTEM_DEPS=ON`
+  switches to system libraries. Windows CPack ZIP packaging.
+- New tests:
+  - `tests/test_platform.c`: path/fs/getdents/binary IO/stat, process spawn
+    quoting/pipes/exit/terminate, iconv, threads/cond/once, atomics.
+  - `tests/mt_test_helper.c`: cross-platform helper for spawn/pre tests.
+  - `tests/test_cli_smoke.py`: external-tool-independent CLI smoke coverage
+    (recursive/ignore/UTF-8 filenames/CRLF/UTF-16/`--pre`/hyperlinks).
+- CI expanded with:
+  - `windows-latest` MSVC build, CTest (unit/fuzz/platform/cli_smoke/release),
+    install smoke check, and CPack ZIP artifact validation.
+  - Linux dependency variants matrix (`system-deps`, `vendored-regex`).
+  - Release publishing job gated on both Linux and Windows jobs, publishing
+    Linux packages and Windows ZIP together.
+
+### Changed
+- `src/regex.h` renamed to `src/mt_regex.h` to avoid collision with system
+  regex headers; all sources updated.
+- `fnmatch` use in engine.c replaced with internal `glob_match_raw`.
+- Thread APIs use `mt_thread.h` abstraction instead of direct pthreads.
+- README/man page updated for cross-platform builds, tests, CI and Windows
+  support; project version bumped to 1.0.0.
+
 ## 0.1.0
 
 ### Added

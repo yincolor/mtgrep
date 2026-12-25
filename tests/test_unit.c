@@ -1,7 +1,7 @@
 #include "mtgrep.h"
 #include "glob.h"
 #include "simd.h"
-#include "regex.h"
+#include "mt_regex.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

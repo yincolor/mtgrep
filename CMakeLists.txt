@@ -1,19 +1,55 @@
 cmake_minimum_required(VERSION 3.16)
-project(mtgrep VERSION 0.1.0 LANGUAGES C HOMEPAGE_URL "https://github.com/yincolor/mtgrep")
+project(mtgrep VERSION 1.0.0 LANGUAGES C HOMEPAGE_URL "https://github.com/yincolor/mtgrep")
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-set(CMAKE_C_EXTENSIONS ON)
+if(MSVC)
+    set(CMAKE_C_EXTENSIONS OFF)
+else()
+    set(CMAKE_C_EXTENSIONS ON)
+endif()
 
 option(MTGREP_ASAN "Enable ASan/UBSan/LSan" OFF)
 option(MTGREP_TSAN "Enable TSan" OFF)
 option(MTGREP_SIMD "Enable runtime SIMD dispatch" ON)
 
-find_package(PkgConfig REQUIRED)
-find_package(Threads REQUIRED)
-pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
-pkg_check_modules(LZMA REQUIRED IMPORTED_TARGET liblzma)
-find_package(ZLIB REQUIRED)
+include(cmake/Deps.cmake)
+
+option(MTGREP_FORCE_VENDORED_REGEX
+       "Use bundled gnulib GNU regex instead of libc's implementation" OFF)
+include(CheckSymbolExists)
+if(MTGREP_FORCE_VENDORED_REGEX OR WIN32)
+    set(MTGREP_HAVE_GNU_REGEX 0)
+else()
+    set(CMAKE_REQUIRED_DEFINITIONS "-D_GNU_SOURCE")
+    check_symbol_exists(re_compile_pattern "regex.h" MTGREP_HAVE_GNU_REGEX)
+    unset(CMAKE_REQUIRED_DEFINITIONS)
+endif()
+
+add_library(mtgrep_platform STATIC)
+if(WIN32)
+    target_sources(mtgrep_platform PRIVATE
+        src/platform/mt_thread_win32.c
+        src/platform/mt_platform_win32.c
+        src/platform/mt_iconv_win32.c)
+    if(MSVC)
+        target_compile_definitions(mtgrep_platform PRIVATE
+            _CRT_SECURE_NO_WARNINGS)
+        target_compile_options(mtgrep_platform PRIVATE /W3 /utf-8)
+    else()
+        target_compile_definitions(mtgrep_platform PRIVATE _GNU_SOURCE)
+        target_compile_options(mtgrep_platform PRIVATE
+            -Wall -Wextra -Wno-unused-parameter)
+    endif()
+else()
+    find_package(Threads REQUIRED)
+    target_sources(mtgrep_platform PRIVATE
+        src/platform/mt_thread_posix.c
+        src/platform/mt_platform_posix.c)
+    target_link_libraries(mtgrep_platform PUBLIC Threads::Threads)
+    target_compile_definitions(mtgrep_platform PUBLIC _GNU_SOURCE)
+endif()
+target_include_directories(mtgrep_platform PUBLIC src)
 
 set(MTGREP_CORE_SOURCES
     src/util.c
@@ -29,11 +65,41 @@ set(MTGREP_CORE_SOURCES
     src/traverse.c
 )
 
+if(NOT MTGREP_HAVE_GNU_REGEX)
+    add_library(mtgrep_gnulib_regex STATIC
+        third_party/gnulib_regex/mt_gnulib_regex.c)
+    target_include_directories(mtgrep_gnulib_regex SYSTEM PUBLIC
+        third_party/gnulib_regex)
+    if(MSVC)
+        target_compile_definitions(mtgrep_gnulib_regex PRIVATE
+            _CRT_SECURE_NO_WARNINGS)
+        target_compile_options(mtgrep_gnulib_regex PRIVATE /W0)
+    else()
+        target_compile_options(mtgrep_gnulib_regex PRIVATE -w)
+        target_compile_definitions(mtgrep_gnulib_regex PRIVATE _GNU_SOURCE)
+    endif()
+endif()
+
 add_library(mtgrepcore STATIC ${MTGREP_CORE_SOURCES})
 target_include_directories(mtgrepcore PUBLIC src)
-target_compile_definitions(mtgrepcore PUBLIC _GNU_SOURCE)
-target_compile_options(mtgrepcore PRIVATE -Wall -Wextra -Wno-unused-parameter -g)
-target_link_libraries(mtgrepcore PUBLIC PkgConfig::PCRE2 PkgConfig::LZMA ZLIB::ZLIB Threads::Threads m ${CMAKE_DL_LIBS})
+if(NOT MTGREP_HAVE_GNU_REGEX)
+    target_compile_definitions(mtgrepcore PRIVATE MTGREP_USE_VENDORED_REGEX=1)
+    target_link_libraries(mtgrepcore PUBLIC mtgrep_gnulib_regex)
+endif()
+if(MSVC)
+    target_compile_definitions(mtgrepcore PUBLIC
+        _CRT_SECURE_NO_WARNINGS
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN)
+    target_compile_options(mtgrepcore PRIVATE /W3 /utf-8)
+else()
+    target_compile_definitions(mtgrepcore PUBLIC _GNU_SOURCE)
+    target_compile_options(mtgrepcore PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+target_link_libraries(mtgrepcore PUBLIC mtgrep_platform mtgrep_deps)
+if(UNIX)
+    target_link_libraries(mtgrepcore PUBLIC m ${CMAKE_DL_LIBS})
+endif()
 if(MTGREP_SIMD)
     target_compile_definitions(mtgrepcore PUBLIC MTGREP_ENABLE_SIMD=1)
 endif()
@@ -60,7 +126,11 @@ add_custom_target(mtgrep_embed DEPENDS "${MTGREP_EMBED_HEADER}")
 add_executable(mtgrep src/main.c)
 add_dependencies(mtgrep mtgrep_embed)
 target_include_directories(mtgrep PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_compile_options(mtgrep PRIVATE -Wall -Wextra -Wno-unused-parameter -g)
+if(MSVC)
+    target_compile_options(mtgrep PRIVATE /W3 /utf-8)
+else()
+    target_compile_options(mtgrep PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
 target_link_libraries(mtgrep PRIVATE mtgrepcore)
 
 if(MTGREP_ASAN)
@@ -102,7 +172,11 @@ set(CPACK_PACKAGE_VERSION_MINOR "${PROJECT_VERSION_MINOR}")
 set(CPACK_PACKAGE_VERSION_PATCH "${PROJECT_VERSION_PATCH}")
 set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
 set(CPACK_RESOURCE_FILE_README "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
-set(CPACK_GENERATOR "TGZ;DEB;RPM")
+if(WIN32)
+    set(CPACK_GENERATOR "ZIP")
+else()
+    set(CPACK_GENERATOR "TGZ;DEB;RPM")
+endif()
 set(CPACK_SOURCE_GENERATOR "TGZ")
 set(CPACK_PACKAGE_CHECKSUM "SHA256")
 set(CPACK_SOURCE_PACKAGE_CHECKSUM "SHA256")
@@ -118,7 +192,12 @@ set(CPACK_SOURCE_IGNORE_FILES
 set(CPACK_DEBIAN_PACKAGE_SECTION "utils")
 set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
 set(CPACK_DEBIAN_PACKAGE_MAINTAINER "mtgrep maintainers")
-set(CPACK_DEBIAN_PACKAGE_DEPENDS "libc6, libpcre2-8-0, liblzma5, zlib1g")
+if(NOT MTGREP_USE_SYSTEM_DEPS)
+    set(MTGREP_CPACK_DEPS "")
+else()
+    set(MTGREP_CPACK_DEPS "libc6, libpcre2-8-0, liblzma5, zlib1g")
+endif()
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "${MTGREP_CPACK_DEPS}")
 set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 set(CPACK_RPM_PACKAGE_SUMMARY "${CPACK_PACKAGE_DESCRIPTION_SUMMARY}")
 set(CPACK_RPM_PACKAGE_DESCRIPTION "${CPACK_PACKAGE_DESCRIPTION}")

@@ -241,14 +241,22 @@ grep 模式：
 
 ## 暂不做/后续评估（经用户确认）
 
-- [ ] io_uring 模块（当前 v0.1 **不引入 liburing 依赖**）：此前计划先用 strace/
+- [ ] io_uring 模块（当前 v1.0 **不引入 liburing 依赖**）：此前计划先用 strace/
       perf 证明 open/read/statx 瓶点，再实现 per-worker ring、运行时探测、同步
       回退、取消/早停 drain 与 `MTGREP_NO_URING=1`；经确认本轮暂不做。
 
 ## 5. 工程/发布
 
+- [x] v1.0.0 跨平台与 Windows 平台层：POSIX/Win32 线程、文件系统/遍历、进程管道、
+      信号、iconv 编码转换、MSVC 原子操作；vendored GNU regex 回退；CMake
+      FetchContent 内置依赖与 Windows CPack ZIP。
+- [x] v1.0.0 测试增强：`test_platform.c` 覆盖路径/文件/目录遍历/进程/编码/线程/原子，
+      `cli_smoke` 覆盖不依赖外部 grep/rg 的 CLI 场景；Windows MSVC CI 运行
+      unit/fuzz/platform/cli_smoke/release。
 - [x] GitHub Actions/CI workflow：Release、ASan+UBSan+LSan、TSan、valgrind、
-      cppcheck、scan-build、bench smoke、`MTGREP_SIMD=0` 差分。
+      cppcheck、scan-build、bench smoke、`MTGREP_SIMD=0` 差分，以及 Windows MSVC
+      构建/测试/打包、Linux system-deps 与 vendored-regex 矩阵；tag 发布同时上传
+      Linux 与 Windows 产物。
       - 已完成：新增 `.github/workflows/ci.yml`，包含 `release`（Release 构建、
         ctest、安装验收、bench smoke JSON、TGZ/DEB/RPM/源码包与 SHA256、包元数据与
         内容校验、tag 发布）、`asan`、`tsan`、`valgrind`、`static-analysis`（cppcheck + scan-build）、

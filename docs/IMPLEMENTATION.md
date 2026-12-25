@@ -9,6 +9,10 @@
 > - fd 10.5.2：`/opt/code/C/tools/fd/fd`（仅作目录遍历参考，不是 mtgrep 的功能目标）
 >
 > 项目目录：`/opt/code/C/mtgrep/`（当前包含本实施文档、`LICENSE`、`docs/` 与 `code_sample` 参考代码合集）。
+>
+> 版本说明：本文档最初对应 v0.1.0 实施计划；v1.0.0 在此基础上补齐了 Windows
+> 平台层（文件系统/遍历/进程/编码/线程/原子操作）、跨平台构建与打包、vendored
+> GNU regex 回退、平台层/CLI smoke 测试以及 Windows MSVC CI。
 
 ---
 
@@ -33,14 +37,15 @@
 
 ### 1.2 非目标（v0.1 不做或明确后置）
 
-- 非 Linux 平台（macOS/Windows）；依赖 Linux `getdents64`、`openat`、`statx`（可选
-  io_uring）等。
+- 非 Linux 平台（macOS/Windows）；v1.0.0 已引入 POSIX/Win32 平台层，v0.1.0 初始
+  计划中的 Linux 专用实现已被平台抽象替代（macOS 尚未专门验证）。
 - `--search-zip`、`--pre`、`--hyperlink`、JSON 输出、完整 `--multiline` 语义、完整编码转换
   （`-E/--encoding`）、完整 Unicode 高级匹配语义。
 - 完整复制 ripgrep 全部选项、全部内置 type 列表、所有边界输出格式（例如复杂 TTY heading
   布局）；优先保证 P0/P1 与常见脚本用法。
 - 排序输出（mtgrep 默认并行、不保证输出顺序；`--sort` 不实现）。
-- Windows 路径/大小写规则。
+- Windows 路径/大小写规则等高级兼容细节；v1.0.0 已覆盖 Windows 基本路径/Unicode
+  文件名/平台层行为，更多边界差异仍需持续补测。
 
 ### 1.3 许可证与代码复用（已确认）
 
@@ -565,7 +570,7 @@ worker loop:
 
 ### 7.1 构建配置（CMake，参考 fnd）
 
-- 项目：`cmake_minimum_required(VERSION 3.16)`，`project(mtgrep VERSION 0.1.0 LANGUAGES C)`，
+- 项目：`cmake_minimum_required(VERSION 3.16)`，`project(mtgrep VERSION 1.0.0 LANGUAGES C)`，
   C11/gnu11，`find_package(PkgConfig)`、`find_package(Threads)`、`pkg_check_modules`
   `liburing`（若暂不使用可先不链接 uring，但保留可选开关）、`libpcre2-8`、
   `find_library(jemalloc)`。
@@ -671,7 +676,7 @@ ctest --test-dir build-tsan --output-on-failure
   `--one-file-system`、`--type-list`、`--crlf` 等）；未实现选项清晰报错。
 - 完整测试矩阵 + ASan/TSan/valgrind/静态分析；CI workflow（Release/ASan/TSan/bench
   smoke）；README 包含构建、使用、兼容差异、性能数据与环境变量；man page；CHANGELOG；
-  版本 `0.1.0`；可参考 fnd 的发布打包流程（可选，不要求第一阶段）。
+  版本 `1.0.0`；可参考 fnd 的发布打包流程（可选，不要求第一阶段）。
 - 交付：全部测试通过、文档完整、性能基线提交、可复现构建。
 
 ---

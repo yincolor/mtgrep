@@ -20,10 +20,10 @@ def main():
 
     root = Path(args.source_dir)
     mtgrep = str(Path(args.mtgrep).resolve())
-    cli = (root / "src/cli.c").read_text()
+    cli = (root / "src/cli.c").read_text(encoding="utf-8")
     longs = sorted(set(re.findall(r'"(--[a-z0-9-]+)', cli)))
     man_path = root / "docs/mtgrep.1"
-    man = man_path.read_text()
+    man = man_path.read_text(encoding="utf-8")
     man_plain = man.replace("\\-", "-")
     man_opts = set(re.findall(r"(?<![\w-])--[a-z][a-z0-9-]*", man_plain))
     missing = [o for o in longs if o not in man_opts]
@@ -40,7 +40,7 @@ def main():
         "complete-fish": root / "completions/mtgrep.fish",
     }
     for kind, path in comp_files.items():
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         for opt in longs:
             needle = f"-l {opt[2:]}" if kind == "complete-fish" else opt
             if needle not in text:

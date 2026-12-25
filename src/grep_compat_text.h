@@ -79,7 +79,7 @@ static const char GREP_COMPAT_HELP[] =
     "General help using GNU software: <https://www.gnu.org/gethelp/>\n";
 
 static const char GREP_COMPAT_VERSION[] =
-    "mtgrep 0.1.0\n"
+    "mtgrep 1.0.0\n"
     "Copyright (C) 2025 Free Software Foundation, Inc.\n"
     "License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\n"
     "This is free software: you are free to change and redistribute it.\n"

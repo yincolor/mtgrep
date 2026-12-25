@@ -14,3 +14,8 @@ must make the corresponding source available under the same license.
 Third-party runtime dependency:
 - libpcre2-8 (BSD-3-Clause) for the current PCRE2 regex backend (scheduled for
   optional replacement in TODO.md).
+
+Bundled GNU regex fallback:
+- third_party/gnulib_regex contains the GNU C Library regular expression
+  implementation from gnulib (LGPL-2.1-or-later), used on platforms whose libc
+  does not provide the GNU regex API (e.g. Windows/MSVC).

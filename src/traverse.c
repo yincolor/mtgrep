@@ -1,25 +1,19 @@
 #include "mtgrep.h"
 #include "ignore.h"
 #include "glob.h"
-#include "regex.h"
+#include "mt_regex.h"
 #include "simd.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <dirent.h>
-#include <pthread.h>
 #include <time.h>
 #include <signal.h>
-#include <sys/stat.h>
-#include <sys/syscall.h>
-#include <sys/types.h>
-#include <sys/time.h>
-#include <sys/resource.h>
 #include <limits.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 
 /* Traversal and work scheduling adapted from fnd src/traverse.c / queue.c
    (AGPL-3.0), simplified to mtgrep's directory/file-batch model. */
@@ -31,6 +25,9 @@
 #define FD_PER_THREAD 8
 
 static int fd_limited_threads(void) {
+#ifdef _WIN32
+    return MAX_THREADS;
+#else
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) != 0 ||
         rl.rlim_cur == RLIM_INFINITY)
@@ -44,18 +41,11 @@ static int fd_limited_threads(void) {
     if (n > MAX_THREADS)
         n = MAX_THREADS;
     return (int)n;
+#endif
 }
 
 atomic_bool mtgrep_signal_stop;
 atomic_int mtgrep_signal_number;
-
-struct linux_dirent64 {
-    uint64_t d_ino;
-    int64_t d_off;
-    unsigned short d_reclen;
-    unsigned char d_type;
-    char d_name[];
-};
 
 enum work_kind {
     WORK_DIR = 0,
@@ -187,12 +177,12 @@ struct traverse_ctx {
     bool quiet_stop;
     bool ready_for_threads;
     atomic_bool helpers_started;
-    pthread_t *helper_threads;
+    mt_thread_t *helper_threads;
     struct thread_arg *helper_args;
     int helpers_created;
     struct ignore_config igcfg;
-    pthread_mutex_t qlock;
-    pthread_cond_t qcond;
+    mt_mutex_t qlock;
+    mt_cond_t qcond;
     struct work_item **q;
     size_t qcap;
     size_t qhead;
@@ -263,15 +253,15 @@ static struct work_item *ring_pop(struct work_item **arr, size_t cap,
 }
 
 static void q_push(struct traverse_ctx *tc, struct work_item *it) {
-    pthread_mutex_lock(&tc->qlock);
+    mt_mutex_lock(&tc->qlock);
     if (it->kind == WORK_DIR)
         ring_push(&tc->q, &tc->qcap, &tc->qhead, &tc->qtail, &tc->qcount, it);
     else
         ring_push(&tc->hq, &tc->hqcap, &tc->hqhead, &tc->hqtail,
                   &tc->hqcount, it);
     tc->pending++;
-    pthread_cond_signal(&tc->qcond);
-    pthread_mutex_unlock(&tc->qlock);
+    mt_cond_signal(&tc->qcond);
+    mt_mutex_unlock(&tc->qlock);
     maybe_spawn_helpers(tc);
 }
 
@@ -280,7 +270,7 @@ static bool stop_requested(void) {
 }
 
 static struct work_item *q_pop(struct traverse_ctx *tc) {
-    pthread_mutex_lock(&tc->qlock);
+    mt_mutex_lock(&tc->qlock);
     for (;;) {
         struct work_item *it = ring_pop(tc->hq, tc->hqcap, &tc->hqhead,
                                         &tc->hqtail, &tc->hqcount);
@@ -288,38 +278,31 @@ static struct work_item *q_pop(struct traverse_ctx *tc) {
             it = ring_pop(tc->q, tc->qcap, &tc->qhead, &tc->qtail,
                           &tc->qcount);
         if (it) {
-            pthread_mutex_unlock(&tc->qlock);
+            mt_mutex_unlock(&tc->qlock);
             return it;
         }
         if (tc->pending == 0 || stop_requested() ||
             atomic_load_explicit(&tc->stop, memory_order_relaxed)) {
-            pthread_mutex_unlock(&tc->qlock);
+            mt_mutex_unlock(&tc->qlock);
             return NULL;
         }
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 50 * 1000 * 1000;
-        if (ts.tv_nsec >= 1000000000) {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000;
-        }
-        pthread_cond_timedwait(&tc->qcond, &tc->qlock, &ts);
+        mt_cond_timedwait_ms(&tc->qcond, &tc->qlock, 50);
     }
 }
 
 static void q_done(struct traverse_ctx *tc) {
-    pthread_mutex_lock(&tc->qlock);
+    mt_mutex_lock(&tc->qlock);
     if (tc->pending > 0)
         tc->pending--;
     if (tc->pending == 0)
-        pthread_cond_broadcast(&tc->qcond);
-    pthread_mutex_unlock(&tc->qlock);
+        mt_cond_broadcast(&tc->qcond);
+    mt_mutex_unlock(&tc->qlock);
 }
 
 static void maybe_spawn_helpers(struct traverse_ctx *tc) {
     if (tc->nthreads <= 1 || !tc->ready_for_threads)
         return;
-    pthread_mutex_lock(&tc->qlock);
+    mt_mutex_lock(&tc->qlock);
     /* Width-adaptive lazy startup: keep at least one queued item per
      * thread, spawning helpers as the frontier widens.  Deep/narrow
      * trees (or small inputs) avoid creating threads that never get
@@ -338,12 +321,12 @@ static void maybe_spawn_helpers(struct traverse_ctx *tc) {
         int i = tc->helpers_created + 1;
         tc->helper_args[i - 1].tc = tc;
         tc->helper_args[i - 1].idx = i;
-        if (pthread_create(&tc->helper_threads[i - 1], NULL, worker_thread,
-                           &tc->helper_args[i - 1]) != 0)
+        if (mt_thread_create(&tc->helper_threads[i - 1], worker_thread,
+                          &tc->helper_args[i - 1]) != 0)
             break;
         tc->helpers_created++;
     }
-    pthread_mutex_unlock(&tc->qlock);
+    mt_mutex_unlock(&tc->qlock);
 }
 
 static void ensure_buf(char **buf, size_t *cap, size_t need) {
@@ -621,7 +604,7 @@ static void process_dir(struct worker *w, struct work_item *item) {
         if (stop_requested() ||
             atomic_load_explicit(&tc->stop, memory_order_relaxed))
             break;
-        ssize_t n = syscall(SYS_getdents64, dirfd, w->dentbuf, w->dentcap);
+        ssize_t n = mt_getdents(dirfd, w->dentbuf, w->dentcap);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -631,14 +614,14 @@ static void process_dir(struct worker *w, struct work_item *item) {
         if (n == 0)
             break;
         size_t pos = 0;
-        while (pos + offsetof(struct linux_dirent64, d_name) <= (size_t)n) {
-            struct linux_dirent64 *d =
-                (struct linux_dirent64 *)(void *)(w->dentbuf + pos);
-            if (d->d_reclen < offsetof(struct linux_dirent64, d_name) + 1 ||
+        while (pos + offsetof(struct mt_dirent64, d_name) <= (size_t)n) {
+            struct mt_dirent64 *d =
+                (struct mt_dirent64 *)(void *)(w->dentbuf + pos);
+            if (d->d_reclen < offsetof(struct mt_dirent64, d_name) + 1 ||
                 pos + d->d_reclen > (size_t)n)
                 break;
             size_t maxname =
-                d->d_reclen - offsetof(struct linux_dirent64, d_name);
+                d->d_reclen - offsetof(struct mt_dirent64, d_name);
             const char *name = d->d_name;
             size_t nlen = strnlen(name, maxname);
             pos += d->d_reclen;
@@ -953,9 +936,17 @@ static void signal_handler(int signo) {
     atomic_store_explicit(&mtgrep_signal_stop, true, memory_order_relaxed);
 }
 
+#ifdef _WIN32
+static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    (void)ctrl_type;
+    signal_handler(SIGINT);
+    return TRUE;
+}
+#endif
+
 static char *trim_trailing_slashes(const char *p) {
     size_t n = strlen(p);
-    while (n > 1 && p[n - 1] == '/')
+    while (n > 1 && (p[n - 1] == '/' || p[n - 1] == '\\'))
         n--;
     return xstrndup(p, n);
 }
@@ -1149,8 +1140,8 @@ int traverse_run(struct options *opt) {
     if (opt->hostname_bin && *opt->hostname_bin)
         search_set_hostname_command(opt->hostname_bin);
 
-    pthread_mutex_init(&tc.qlock, NULL);
-    pthread_cond_init(&tc.qcond, NULL);
+    mt_mutex_init(&tc.qlock);
+    mt_cond_init(&tc.qcond);
     output_init(&tc.out, opt, &tc.stop);
 
     size_t root_count = 0;
@@ -1169,8 +1160,16 @@ int traverse_run(struct options *opt) {
             } else if (opt->mode == MT_MODE_RIPGREP && !opt->files_mode) {
                 struct stat sin;
                 if (fstat(STDIN_FILENO, &sin) == 0 &&
-                    (S_ISFIFO(sin.st_mode) || S_ISREG(sin.st_mode)))
+                    (S_ISFIFO(sin.st_mode) || S_ISREG(sin.st_mode))) {
                     use_stdin = true;
+                }
+#ifdef _WIN32
+                if (!use_stdin) {
+                    DWORD ft = GetFileType(GetStdHandle(STD_INPUT_HANDLE));
+                    if (ft == FILE_TYPE_PIPE || ft == FILE_TYPE_DISK)
+                        use_stdin = true;
+                }
+#endif
             }
             if (use_stdin) {
                 root_count++;
@@ -1307,6 +1306,11 @@ int traverse_run(struct options *opt) {
         nthreads = fd_thread_cap;
     tc.nthreads = nthreads;
 
+#ifdef _WIN32
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    signal(SIGINT, signal_handler);
+    signal(SIGTERM, signal_handler);
+#else
     struct sigaction sa, old_int, old_term;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = signal_handler;
@@ -1314,6 +1318,7 @@ int traverse_run(struct options *opt) {
     sigaction(SIGINT, &sa, &old_int);
     sigaction(SIGTERM, &sa, &old_term);
     signal(SIGPIPE, SIG_IGN);
+#endif
 
     tc.workers = xcalloc((size_t)nthreads, sizeof(*tc.workers));
     for (int i = 0; i < nthreads; i++) {
@@ -1349,13 +1354,19 @@ int traverse_run(struct options *opt) {
     /* If helper creation failed, the current thread still executes the work. */
     worker_loop(&tc, 0);
     for (int i = 0; i < tc.helpers_created; i++)
-        pthread_join(tc.helper_threads[i], NULL);
+        mt_thread_join(&tc.helper_threads[i]);
     free(tc.helper_threads);
     free(tc.helper_args);
 
+#ifdef _WIN32
+    SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+#else
     sigaction(SIGINT, &old_int, NULL);
     sigaction(SIGTERM, &old_term, NULL);
     signal(SIGPIPE, SIG_DFL);
+#endif
 
     apply_sorted_search(&tc);
     work_end_ns = now_monotonic_ns();
@@ -1442,7 +1453,7 @@ int traverse_run(struct options *opt) {
     print_stats(&tc, totals);
 
     /* Drain any items left if threads exited before queue empty. */
-    pthread_mutex_lock(&tc.qlock);
+    mt_mutex_lock(&tc.qlock);
     for (;;) {
         struct work_item *it = NULL;
         if (tc.hqcount > 0) {
@@ -1456,15 +1467,15 @@ int traverse_run(struct options *opt) {
         } else {
             break;
         }
-        pthread_mutex_unlock(&tc.qlock);
+        mt_mutex_unlock(&tc.qlock);
         destroy_item(it);
-        pthread_mutex_lock(&tc.qlock);
+        mt_mutex_lock(&tc.qlock);
     }
-    pthread_mutex_unlock(&tc.qlock);
+    mt_mutex_unlock(&tc.qlock);
     free(tc.q);
     free(tc.hq);
-    pthread_cond_destroy(&tc.qcond);
-    pthread_mutex_destroy(&tc.qlock);
+    mt_cond_destroy(&tc.qcond);
+    mt_mutex_destroy(&tc.qlock);
     uint64_t files_bytes_printed =
         atomic_load_explicit(&tc.out.bytes_printed, memory_order_relaxed);
     output_destroy(&tc.out);

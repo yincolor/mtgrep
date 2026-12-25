@@ -21,8 +21,6 @@ jobs:
   release:
     name: Release build, tests, install, package
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -101,15 +99,76 @@ jobs:
             build/mtgrep*.sha256
           if-no-files-found: error
 
-      - name: Publish GitHub Release for tags
-        if: startsWith(github.ref, 'refs/tags/v')
+  windows:
+    name: Windows MSVC build, tests, package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Configure (MSVC, bundled dependencies)
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Run CTest suite
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONUTF8: "1"
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Install and smoke installed binary
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            build/mtgrep-*.tar.gz build/mtgrep*.deb build/mtgrep-*.rpm \
-            build/mtgrep*.sha256 \
-            --title "mtgrep $GITHUB_REF_NAME" --generate-notes
+          cmake --install build --config Release --prefix install-test
+          .\install-test\bin\mtgrep.exe --version
+          .\install-test\bin\mtgrep.exe --mode ripgrep --help | Out-Null
+
+      - name: Build Windows ZIP package
+        shell: pwsh
+        run: |
+          cd build
+          cpack --config CPackConfig.cmake -C Release
+          Get-ChildItem mtgrep-*.zip, mtgrep*.sha256
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: mtgrep-windows-packages
+          path: |
+            build/mtgrep-*.zip
+            build/mtgrep*.sha256
+          if-no-files-found: error
+
+  linux-variants:
+    name: Linux ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: system-deps
+            cmake_args: -DMTGREP_USE_SYSTEM_DEPS=ON
+          - name: vendored-regex
+            cmake_args: -DMTGREP_USE_SYSTEM_DEPS=ON -DMTGREP_FORCE_VENDORED_REGEX=ON
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config python3 \
+            libpcre2-dev liblzma-dev zlib1g-dev
+      - name: Configure and build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug ${{ matrix.cmake_args }}
+          cmake --build build -j"${CMAKE_BUILD_PARALLEL_LEVEL}"
+      - name: Run platform and core tests
+        run: |
+          ctest --test-dir build --output-on-failure \
+            -R "unit|fuzz_smoke|platform|cli_smoke|release"
 
   asan:
     name: ASan + UBSan + LSan
@@ -238,3 +297,30 @@ jobs:
           cmake -S . -B build-scalar -DCMAKE_BUILD_TYPE=Release -DMTGREP_SIMD=OFF
           cmake --build build-scalar -j"${CMAKE_BUILD_PARALLEL_LEVEL}"
           ctest --test-dir build-scalar --output-on-failure
+
+  publish-release:
+    name: Publish GitHub Release for tags
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux packages
+        uses: actions/download-artifact@v4
+        with:
+          name: mtgrep-release-packages
+          path: dist/linux
+      - name: Download Windows packages
+        uses: actions/download-artifact@v4
+        with:
+          name: mtgrep-windows-packages
+          path: dist/windows
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            dist/linux/* dist/windows/* \
+            --title "mtgrep $GITHUB_REF_NAME" --generate-notes

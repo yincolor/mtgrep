@@ -1,6 +1,6 @@
 # mtgrep
 
-`mtgrep` 是一个 Linux 平台、C11、多线程的 grep 类文本搜索工具。它在同一套
+`mtgrep` 是一个跨平台（Linux/POSIX 与 Windows）、C11、多线程的 grep 类文本搜索工具。它在同一套
 目录遍历、流式读取、匹配、输出与线程池实现之上提供两种兼容模式：
 
 - **默认模式（grep 模式）**：对齐 GNU grep 3.12 的常用子集，支持 BRE/ERE/
@@ -14,10 +14,22 @@
 
 ## 构建
 
-依赖：GCC/Clang、CMake ≥ 3.16、pkg-config、`libpcre2-8`、`liblzma`、zlib、
-pthreads、Python 3（仅测试与基准脚本需要）。参考工具默认从 `PATH` 查找
+依赖：C11 编译器（GCC/Clang/MSVC）、CMake ≥ 3.16、Python 3（仅测试与基准脚本
+需要）。默认通过 CMake FetchContent 自动获取并静态构建 PCRE2 10.44（8-bit + JIT）、
+zlib 1.3.1 与 xz 5.6.3；离线构建可用 `FETCHCONTENT_SOURCE_DIR_<NAME>`
+指向本地源码，或使用 `-DMTGREP_USE_SYSTEM_DEPS=ON` 改用系统
+`libpcre2-8`/`liblzma`/zlib（需要 pkg-config）。参考工具默认从 `PATH` 查找
 `rg`/`grep`，本仓库开发环境也兼容 `/opt/code/C/tools/ripgrep/rg` 与
 `/usr/bin/grep`。
+
+Linux/glibc 上若 libc 提供 GNU regex API，则直接使用 libc 实现；其他平台自动
+编译 `third_party/gnulib_regex` 作为回退（可用
+`-DMTGREP_FORCE_VENDORED_REGEX=ON` 强制使用）。线程层、文件系统遍历、进程管道、
+信号处理与字符编码转换均已提供 POSIX/Win32 两套实现：
+`src/platform/mt_platform_{posix,win32}.c`、`mt_iconv_win32.c`。Windows 构建默认
+使用 FetchContent 静态依赖，已通过 MinGW-w64 交叉编译与链接验证；原生 Windows
+MSVC 构建、平台层测试、CLI smoke 与 ZIP 打包由 `.github/workflows/ci.yml` 中的
+`windows-latest` job 持续验证。
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -58,9 +70,11 @@ cpack --config CPackConfig.cmake           # TGZ/DEB/RPM 包 + .sha256
 cpack --config CPackSourceConfig.cmake     # 源码包 + .sha256
 ```
 
-CI workflow 位于 `.github/workflows/ci.yml`，覆盖 Release 构建/测试/安装验收/打包（TGZ/DEB/RPM）、
-ASan+UBSan+LSan、TSan、valgrind、cppcheck、scan-build、bench smoke 和
-`MTGREP_SIMD=OFF` 标量回退。
+CI workflow 位于 `.github/workflows/ci.yml`，覆盖 Linux Release 构建/测试/安装验收/
+打包（TGZ/DEB/RPM）、ASan+UBSan+LSan、TSan、valgrind、cppcheck、scan-build、
+bench smoke、`MTGREP_SIMD=OFF` 标量回退、系统依赖与 vendored regex 变体，以及
+Windows MSVC 构建、平台层测试、CLI smoke 和 CPack ZIP 打包；tag 发布同时上传
+Linux 与 Windows 产物。
 
 ## 使用示例
 
@@ -83,7 +97,8 @@ mtgrep --mode ripgrep --files -g '*.txt' .
 
 ### 线程
 
-默认线程数为 `sched_getaffinity` 可见的逻辑 CPU 数（`-j 0` 等价于自动），
+默认线程数为可用逻辑 CPU 数（Linux 使用 `sched_getaffinity`，Windows 使用
+Win32 处理器数量；`-j 0` 等价于自动），
 `-j N` 覆盖，实际 worker 上限 256。线程按需惰性创建；文件批次优先于继续扫描
 子目录，便于早停（`-q`/`-l`）尽快命中。输出顺序不保证，同一文件内匹配行按
 递增顺序输出。

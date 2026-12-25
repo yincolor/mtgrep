@@ -1,5 +1,5 @@
 #include "mtgrep.h"
-#include "regex.h"
+#include "mt_regex.h"
 #include "simd.h"
 #include "engine.h"
 #include "unicode_tables.h"

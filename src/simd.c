@@ -1,9 +1,9 @@
 #include "simd.h"
+#include "mt_thread.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
-#include <stdatomic.h>
-#include <pthread.h>
+#include "platform/mt_atomic.h"
 
 /* Adapted from fnd src/fastscan.c (AGPL-3.0). Runtime AVX2 dispatch with a
    scalar fallback; MTGREP_SIMD=0 forces scalar for differential testing. */
@@ -19,8 +19,8 @@
 #define SIMD_SCALAR 0
 #define SIMD_AVX2 1
 
-static _Atomic int g_simd_mode = SIMD_AUTO;
-static pthread_once_t g_simd_once = PTHREAD_ONCE_INIT;
+static atomic_int g_simd_mode = ATOMIC_VAR_INIT(SIMD_AUTO);
+static mt_once_t g_simd_once = MT_ONCE_INIT;
 
 static inline unsigned char fold(unsigned char c) {
     return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
@@ -42,11 +42,17 @@ static void simd_init(void) {
     atomic_store_explicit(&g_simd_mode, mode, memory_order_release);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define MT_LIKELY(x) __builtin_expect(!!(x), 1)
+#else
+#define MT_LIKELY(x) (x)
+#endif
+
 static inline int simd_mode(void) {
     int m = atomic_load_explicit(&g_simd_mode, memory_order_acquire);
-    if (__builtin_expect(m != SIMD_AUTO, 1))
+    if (MT_LIKELY(m != SIMD_AUTO))
         return m;
-    pthread_once(&g_simd_once, simd_init);
+    mt_once_call(&g_simd_once, simd_init);
     return atomic_load_explicit(&g_simd_mode, memory_order_acquire);
 }
 

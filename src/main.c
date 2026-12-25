@@ -63,6 +63,7 @@ static bool config_args_ripgrep(char **args, size_t nargs) {
 }
 
 int main(int argc, char **argv) {
+    mt_platform_init();
     mt_locale_init();
     struct options opt;
     char **cargv = NULL;

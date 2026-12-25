@@ -2,9 +2,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
 #include <errno.h>
-#include <strings.h>
 
 static bool parse_ansi256_color(const char *val, int *out) {
     if (val[0] == '0' && val[1] == 'x') {
@@ -44,7 +42,7 @@ void output_init(struct output_state *st, const struct options *opt,
                  atomic_bool *stop_flag) {
     memset(st, 0, sizeof(*st));
     st->fd = STDOUT_FILENO;
-    pthread_mutex_init(&st->lock, NULL);
+    mt_mutex_init(&st->lock);
     st->mode = opt->mode;
     st->color_when = opt->color;
     atomic_init(&st->pipe_error, false);
@@ -239,7 +237,7 @@ void output_destroy(struct output_state *st) {
     free(st->sgr_highlight);
     free(st->sgr_sep);
     free(st->sgr_reset);
-    pthread_mutex_destroy(&st->lock);
+    mt_mutex_destroy(&st->lock);
     memset(st, 0, sizeof(*st));
 }
 
@@ -293,10 +291,10 @@ void out_buf_flush(struct out_buf *b, struct output_state *st) {
         b->len = 0;
         return;
     }
-    pthread_mutex_lock(&st->lock);
+    mt_mutex_lock(&st->lock);
     if (!atomic_load_explicit(&st->pipe_error, memory_order_relaxed))
         write_all(st->fd, b->data, b->len, st);
-    pthread_mutex_unlock(&st->lock);
+    mt_mutex_unlock(&st->lock);
     b->len = 0;
 }
 

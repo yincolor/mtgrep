@@ -8,11 +8,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
-#include <stdatomic.h>
-#include <pthread.h>
-#include <sys/stat.h>
+#include "platform/mt_atomic.h"
+#include "mt_thread.h"
+#include "platform/mt_platform.h"
 
-#define MTGREP_VERSION "0.1.0"
+#define MTGREP_VERSION "1.0.0"
 
 enum mt_mode {
     MT_MODE_GREP = 0,
@@ -264,7 +264,7 @@ bool type_rule_matches(const struct type_def *td, const char *rel, size_t rel_le
 
 struct output_state {
     int fd;
-    pthread_mutex_t lock;
+    mt_mutex_t lock;
     bool color;
     enum mt_mode mode;
     enum color_when color_when;
@@ -272,7 +272,7 @@ struct output_state {
     bool line_buffered;
     atomic_bool pipe_error;
     atomic_bool *stop_flag;
-    _Atomic uint64_t bytes_printed;
+    atomic_uint64_t bytes_printed;
     char *sgr_path;
     char *sgr_line;
     char *sgr_column;

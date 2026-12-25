@@ -6,14 +6,14 @@
  * for --auto-hybrid-regex fallback, but normal grep/ripgrep patterns go here.
  */
 #include "mtgrep.h"
-#include "regex.h"
+#include "mt_regex.h"
+#include "glob.h"
 #include "engine.h"
 #include "unicode_tables.h"
 #include <ctype.h>
 #include <wctype.h>
 #include <locale.h>
-#include <fnmatch.h>
-#include </usr/include/regex.h>
+#include "mt_gnu_regex.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1055,17 +1055,14 @@ static int locale_collate_cp(uint32_t a, uint32_t b) {
 static bool litem_match_cp(const struct litem *li, uint32_t cp, bool ci) {
     char buf[8];
     uint32_t test = cp;
-    int flags = FNM_NOESCAPE;
     const char *pat = li->pat;
     if (ci && li->ci_upper && li->pat_ci) {
         test = (uint32_t)towupper((wint_t)cp);
         pat = li->pat_ci;
-    } else if (ci) {
-        flags |= FNM_CASEFOLD;
     }
     size_t n = cp_to_utf8(test, buf);
     buf[n] = '\0';
-    return fnmatch(pat, buf, flags) == 0;
+    return glob_match_raw(pat, buf, ci, false);
 }
 
 static void parse_class_char(struct parser *p, uint32_t *out,

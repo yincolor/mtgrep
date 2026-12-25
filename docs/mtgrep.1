@@ -1,4 +1,4 @@
-.TH MTGREP 1 "2025-12" "mtgrep 0.1.0" "User Commands"
+.TH MTGREP 1 "2025-12" "mtgrep 1.0.0" "User Commands"
 .SH NAME
 mtgrep \- multi-threaded grep with grep and ripgrep compatible modes
 .SH SYNOPSIS
@@ -12,7 +12,8 @@ mtgrep \- multi-threaded grep with grep and ripgrep compatible modes
 \fB\-\-mode=ripgrep\fR \fB\-\-files\fR [\fIOPTION\fR]... [\fIPATH\fR]...
 .SH DESCRIPTION
 .B mtgrep
-is a Linux C11 multi-threaded text search tool.  It provides two external modes
+is a portable C11 multi-threaded text search tool (Linux/POSIX and Windows)
+with native platform abstractions.  It provides two external modes
 that share the same traversal, streaming search, matching, output and scheduling
 pipeline.
 .PP

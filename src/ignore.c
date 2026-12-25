@@ -4,10 +4,6 @@
 #include <string.h>
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/stat.h>
-#include <strings.h>
 #include <limits.h>
 
 /* Adapted from fnd src/ignore.c (AGPL-3.0), extended with .rgignore and
@@ -232,7 +228,7 @@ static bool path_has_dotgit(const char *base) {
 static char *expand_tilde(const char *p) {
     if (!p || p[0] != '~')
         return p ? xstrdup(p) : NULL;
-    const char *home = getenv("HOME");
+    const char *home = mt_home_dir();
     if (!home)
         return xstrdup(p);
     if (p[1] == '\0')
@@ -308,7 +304,7 @@ static char *find_global_git_ignore(void) {
     if (gitcfg && *gitcfg) {
         parse_git_config_file(gitcfg, &configured);
     } else {
-        const char *home = getenv("HOME");
+        const char *home = mt_home_dir();
         const char *xdg = getenv("XDG_CONFIG_HOME");
         if (xdg && *xdg) {
             char *p = path_join(xdg, "git/config");
@@ -323,7 +319,7 @@ static char *find_global_git_ignore(void) {
     }
     if (configured)
         return configured;
-    const char *home = getenv("HOME");
+    const char *home = mt_home_dir();
     const char *xdg = getenv("XDG_CONFIG_HOME");
     if (xdg && *xdg)
         return path_join(xdg, "git/ignore");

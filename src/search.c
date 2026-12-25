@@ -1,21 +1,17 @@
 #include "mtgrep.h"
-#include "regex.h"
+#include "mt_regex.h"
 #include "simd.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/mman.h>
-#include <sys/wait.h>
-#include <iconv.h>
-#include <strings.h>
+#include "platform/mt_iconv.h"
 #include <zlib.h>
 #include <lzma.h>
+#ifndef _WIN32
+#include <sys/mman.h>
 #include <dlfcn.h>
+#endif
 
 #define READ_CHUNK (64 * 1024)
 static size_t read_chunk_size(void) {
@@ -877,7 +873,7 @@ static const char *hyperlink_alias(const char *fmt) {
     return fmt;
 }
 
-static pthread_once_t g_host_once = PTHREAD_ONCE_INIT;
+static mt_once_t g_host_once = MT_ONCE_INIT;
 static char g_hostname[256];
 static const char *g_hostname_cmd;
 
@@ -888,58 +884,42 @@ void search_set_hostname_command(const char *cmd) {
 static void host_init(void) {
     g_hostname[0] = '\0';
     if (g_hostname_cmd && *g_hostname_cmd) {
-        int pfd[2];
-        if (pipe2(pfd, O_CLOEXEC) == 0) {
-            pid_t pid = fork();
-            if (pid == 0) {
-                dup2(pfd[1], STDOUT_FILENO);
-                int dn = open("/dev/null", O_RDONLY);
-                if (dn >= 0) {
-                    dup2(dn, STDIN_FILENO);
-                    if (dn > 2)
-                        close(dn);
-                }
-                close(pfd[0]);
-                close(pfd[1]);
-                execlp(g_hostname_cmd, g_hostname_cmd, (char *)NULL);
-                _exit(127);
+        const char *argv[] = {g_hostname_cmd, NULL};
+        int outfd = -1;
+        struct mt_process *proc = NULL;
+        if (mt_spawn(argv, -1, &outfd, &proc) == 0) {
+            size_t len = 0;
+            while (len < sizeof(g_hostname) - 1) {
+                ssize_t n = read(outfd, g_hostname + len,
+                                 sizeof(g_hostname) - 1 - len);
+                if (n < 0 && errno == EINTR)
+                    continue;
+                if (n <= 0)
+                    break;
+                len += (size_t)n;
             }
-            if (pid > 0) {
-                close(pfd[1]);
-                size_t len = 0;
-                while (len < sizeof(g_hostname) - 1) {
-                    ssize_t n = read(pfd[0], g_hostname + len,
-                                     sizeof(g_hostname) - 1 - len);
-                    if (n < 0 && errno == EINTR)
-                        continue;
-                    if (n <= 0)
-                        break;
-                    len += (size_t)n;
-                }
-                close(pfd[0]);
-                int status = 0;
-                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-                }
-                g_hostname[len] = '\0';
-                size_t a = 0;
-                while (g_hostname[a] == ' ' || g_hostname[a] == '\t' ||
-                       g_hostname[a] == '\n' || g_hostname[a] == '\r')
-                    a++;
-                size_t b = strlen(g_hostname);
-                while (b > a && (g_hostname[b - 1] == ' ' ||
-                                 g_hostname[b - 1] == '\t' ||
-                                 g_hostname[b - 1] == '\n' ||
-                                 g_hostname[b - 1] == '\r'))
-                    b--;
-                memmove(g_hostname, g_hostname + a, b - a);
-                g_hostname[b - a] = '\0';
-                if (g_hostname[0] != '\0' && WIFEXITED(status) &&
-                    WEXITSTATUS(status) == 0)
-                    return;
-            }
+            close(outfd);
+            int exit_code = 0;
+            bool normal = mt_process_wait(proc, &exit_code);
+            mt_process_free(proc);
+            g_hostname[len] = '\0';
+            size_t a = 0;
+            while (g_hostname[a] == ' ' || g_hostname[a] == '\t' ||
+                   g_hostname[a] == '\n' || g_hostname[a] == '\r')
+                a++;
+            size_t b = strlen(g_hostname);
+            while (b > a && (g_hostname[b - 1] == ' ' ||
+                             g_hostname[b - 1] == '\t' ||
+                             g_hostname[b - 1] == '\n' ||
+                             g_hostname[b - 1] == '\r'))
+                b--;
+            memmove(g_hostname, g_hostname + a, b - a);
+            g_hostname[b - a] = '\0';
+            if (g_hostname[0] != '\0' && normal && exit_code == 0)
+                return;
         }
     }
-    if (gethostname(g_hostname, sizeof(g_hostname) - 1) != 0)
+    if (mt_gethostname(g_hostname, sizeof(g_hostname) - 1) != 0)
         g_hostname[0] = '\0';
     g_hostname[sizeof(g_hostname) - 1] = '\0';
 }
@@ -975,7 +955,7 @@ static void emit_hyperlink_url(struct search_worker *w, const char *path,
     const char *fmt = hyperlink_alias(opt->hyperlink_format);
     if (!fmt)
         return;
-    pthread_once(&g_host_once, host_init);
+    mt_once_call(&g_host_once, host_init);
     char *tmp = xstrndup(path, plen);
     char *abs = lexical_abs(tmp);
     free(tmp);
@@ -2804,32 +2784,18 @@ done:
 
 static int stream_external(struct search_worker *w, int fd,
                            struct search_stream *st, const char *cmd) {
-    int pfd[2];
-    if (pipe2(pfd, O_CLOEXEC) != 0)
+    if (lseek(fd, 0, SEEK_SET) < 0)
         return -1;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
+    const char *argv[] = {cmd, "-dc", NULL};
+    int outfd = -1;
+    struct mt_process *proc = NULL;
+    if (mt_spawn(argv, fd, &outfd, &proc) != 0)
         return -1;
-    }
-    if (pid == 0) {
-        if (lseek(fd, 0, SEEK_SET) < 0)
-            _exit(127);
-        if (dup2(fd, STDIN_FILENO) < 0)
-            _exit(127);
-        if (dup2(pfd[1], STDOUT_FILENO) < 0)
-            _exit(127);
-        close(pfd[0]);
-        close(pfd[1]);
-        execlp(cmd, cmd, "-dc", (char *)NULL);
-        _exit(127);
-    }
-    close(pfd[1]);
     char buf[65536];
     int rc = 0;
+    bool interrupted = false;
     for (;;) {
-        ssize_t n = read(pfd[0], buf, sizeof(buf));
+        ssize_t n = read(outfd, buf, sizeof(buf));
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -2843,14 +2809,17 @@ static int stream_external(struct search_worker *w, int fd,
             stop_requested(w->ctx)) {
             if (stop_requested(w->ctx))
                 st->aborted = true;
+            interrupted = true;
             break;
         }
     }
-    close(pfd[0]);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    close(outfd);
+    if (interrupted)
+        mt_process_terminate(proc);
+    int exit_code = 0;
+    bool normal = mt_process_wait(proc, &exit_code);
+    mt_process_free(proc);
+    if (!interrupted && (!normal || exit_code != 0))
         rc = -1;
     return rc;
 }
@@ -2869,6 +2838,7 @@ typedef void (*fn_br_destroy)(BrotliDecoderState *);
 typedef int (*fn_br_stream)(BrotliDecoderState *, size_t *, const unsigned char **,
                             size_t *, unsigned char **, size_t *);
 
+#ifndef _WIN32
 static int stream_lz4_lib(struct search_worker *w, int fd,
                           struct search_stream *st) {
     void *h = dlopen("liblz4.so.1", RTLD_LAZY);
@@ -3007,6 +2977,20 @@ static int stream_brotli_lib(struct search_worker *w, int fd,
     return rc;
 }
 
+#else
+static int stream_lz4_lib(struct search_worker *w, int fd,
+                          struct search_stream *st) {
+    (void)w; (void)fd; (void)st;
+    return -2;
+}
+
+static int stream_brotli_lib(struct search_worker *w, int fd,
+                             struct search_stream *st) {
+    (void)w; (void)fd; (void)st;
+    return -2;
+}
+#endif
+
 enum zip_kind { ZIP_NONE = 0, ZIP_GZIP, ZIP_XZ, ZIP_BZIP2, ZIP_ZSTD,
                 ZIP_LZ4, ZIP_BROTLI };
 
@@ -3057,48 +3041,32 @@ int search_preprocessed(struct search_worker *w, const char *fs_path,
     const struct options *opt = w->ctx->opt;
     if (!opt->pre_command)
         return -1;
-    int pfd[2];
-    if (pipe2(pfd, O_CLOEXEC) != 0) {
+    int in = mt_open_path_retry(AT_FDCWD, fs_path, O_RDONLY | O_CLOEXEC);
+    const char *argv[] = {opt->pre_command, fs_path, NULL};
+    int outfd = -1;
+    struct mt_process *proc = NULL;
+    if (mt_spawn(argv, in, &outfd, &proc) != 0) {
+        if (in >= 0)
+            close(in);
         if (!opt->no_messages)
-            fprintf(stderr, "mtgrep: %s: %s\n", fs_path, strerror(errno));
+            fprintf(stderr,
+                    "mtgrep: %s: preprocessor command could not start: '%s'\n",
+                    disp_path, opt->pre_command);
         atomic_store_explicit(w->ctx->had_error, true, memory_order_relaxed);
         return -1;
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        if (!opt->no_messages)
-            fprintf(stderr, "mtgrep: %s: %s\n", fs_path, strerror(errno));
-        atomic_store_explicit(w->ctx->had_error, true, memory_order_relaxed);
-        return -1;
-    }
-    if (pid == 0) {
-        int in = mt_open_path_retry(AT_FDCWD, fs_path, O_RDONLY | O_CLOEXEC);
-        if (in < 0)
-            in = open("/dev/null", O_RDONLY);
-        if (in >= 0) {
-            dup2(in, STDIN_FILENO);
-            if (in > 2)
-                close(in);
-        }
-        dup2(pfd[1], STDOUT_FILENO);
-        close(pfd[0]);
-        close(pfd[1]);
-        execl(opt->pre_command, opt->pre_command, fs_path, (char *)NULL);
-        _exit(127);
-    }
-    close(pfd[1]);
+    if (in >= 0)
+        close(in);
     w->cur_path = disp_path;
     w->cur_plen = disp_len;
     reset_file_state(w);
     w->is_explicit_root = is_root;
-    int rc = search_fd_internal(w, pfd[0], true, disp_path, disp_len, false,
+    int rc = search_fd_internal(w, outfd, true, disp_path, disp_len, false,
                                 is_root, true);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+    int exit_code = 0;
+    bool normal = mt_process_wait(proc, &exit_code);
+    mt_process_free(proc);
+    if (normal && exit_code == 127) {
         if (!opt->no_messages)
             fprintf(stderr,
                     "mtgrep: %s: preprocessor command could not start: '%s'\n",
@@ -3108,7 +3076,6 @@ int search_preprocessed(struct search_worker *w, const char *fs_path,
     }
     return rc;
 }
-
 
 struct ml_matches {
     struct match_span *v;
@@ -5362,10 +5329,11 @@ static int search_fd_internal(struct search_worker *w, int fd, bool close_fd,
     uint64_t partial_off = 0;
     bool stop = false;
     bool aborted = false;
+#ifndef _WIN32
     const char *no_mmap = getenv("MTGREP_NO_MMAP");
     bool mmap_allowed = !opt->mmap_disable &&
                         !(no_mmap && strcmp(no_mmap, "1") == 0);
-    bool use_mmap = opt->mmap_force;
+    bool use_mmap = mmap_allowed && opt->mmap_force;
     if (mmap_allowed && use_mmap && S_ISREG(st.st_mode) && st.st_size > 0 &&
         (uint64_t)st.st_size <= (uint64_t)SIZE_MAX) {
         size_t mlen = (size_t)st.st_size;
@@ -5404,6 +5372,7 @@ static int search_fd_internal(struct search_worker *w, int fd, bool close_fd,
             return 0;
         }
     }
+#endif
     if (!w->readbuf) {
         w->readcap = read_chunk_size();
         w->readbuf = xmalloc(w->readcap);

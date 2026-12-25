@@ -1186,7 +1186,7 @@ def test_grep_cli_compat(base):
         x = re.sub(rb"(?m)^(?:[^\n:]*/)?grep:", b"mtgrep:", x)
         x = x.replace(b"Usage: grep", b"Usage: mtgrep")
         x = x.replace(b"Try 'grep --help'", b"Try 'mtgrep --help'")
-        x = x.replace(b"grep (GNU grep) 3.12", b"mtgrep 0.1.0")
+        x = x.replace(b"grep (GNU grep) 3.12", b"mtgrep 1.0.0")
         return x
 
     d = "cli"
