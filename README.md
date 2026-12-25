@@ -29,7 +29,7 @@ Linux/glibc 上若 libc 提供 GNU regex API，则直接使用 libc 实现；其
 `src/platform/mt_platform_{posix,win32}.c`、`mt_iconv_win32.c`。Windows 构建默认
 使用 FetchContent 静态依赖，已通过 MinGW-w64 交叉编译与链接验证；原生 Windows
 MSVC 构建、平台层测试、CLI smoke 与 ZIP 打包由 `.github/workflows/ci.yml` 中的
-`windows-latest` job 持续验证。
+`windows-2022` job 持续验证。
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

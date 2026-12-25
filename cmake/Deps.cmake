@@ -26,6 +26,12 @@ if(MTGREP_USE_SYSTEM_DEPS)
 else()
     set(MT_BUNDLED_DEPS ON)
 
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.28")
+        set(MT_FC_EXCLUDE EXCLUDE_FROM_ALL)
+    else()
+        set(MT_FC_EXCLUDE "")
+    endif()
+
     # Keep all bundled libraries static.
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
@@ -44,7 +50,8 @@ else()
     FetchContent_Declare(pcre2
         GIT_REPOSITORY https://github.com/PCRE2Project/pcre2.git
         GIT_TAG        pcre2-10.44
-        GIT_SHALLOW    TRUE)
+        GIT_SHALLOW    TRUE
+        ${MT_FC_EXCLUDE})
 
     # ---- zlib (gzread/gzclose only) ----
     set(ZLIB_BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -55,7 +62,8 @@ else()
     FetchContent_Declare(zlib
         GIT_REPOSITORY https://github.com/madler/zlib.git
         GIT_TAG        v1.3.1
-        GIT_SHALLOW    TRUE)
+        GIT_SHALLOW    TRUE
+        ${MT_FC_EXCLUDE})
 
     # ---- xz / liblzma (single-threaded stream decoder only) ----
     set(XZ_TOOLS   OFF CACHE BOOL "" FORCE)
@@ -67,9 +75,24 @@ else()
     FetchContent_Declare(xz
         GIT_REPOSITORY https://github.com/tukaani-project/xz.git
         GIT_TAG        v5.6.3
-        GIT_SHALLOW    TRUE)
+        GIT_SHALLOW    TRUE
+        ${MT_FC_EXCLUDE})
 
-    FetchContent_MakeAvailable(pcre2 zlib xz)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.28")
+        FetchContent_MakeAvailable(pcre2 zlib xz)
+    else()
+        # add_subdirectory(EXCLUDE_FROM_ALL) keeps third-party install rules
+        # out of the mtgrep install/package tree on older CMake versions too.
+        foreach(_mt_dep pcre2 zlib xz)
+            FetchContent_GetProperties(${_mt_dep})
+            if(NOT ${_mt_dep}_POPULATED)
+                FetchContent_Populate(${_mt_dep})
+            endif()
+            add_subdirectory("${${_mt_dep}_SOURCE_DIR}"
+                             "${${_mt_dep}_BINARY_DIR}"
+                             EXCLUDE_FROM_ALL)
+        endforeach()
+    endif()
 
     # Target names differ slightly between releases / build modes.
     if(TARGET PCRE2::8BIT)
