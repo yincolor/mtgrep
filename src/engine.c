@@ -2726,11 +2726,14 @@ static bool assertion_ok(const struct mt_regex *re, const struct eng_inst *in,
                 return inp->cps[pos - 1] == '\n';
             return inp->bytes[pos - 1] == '\n';
         } else {
-            uint32_t prev = inp->unicode ? inp->cps[pos - 1]
-                                         : inp->bytes[pos - 1];
+            uint32_t prev = inp->unicode
+                                ? inp->cps[pos - 1]
+                                : (uint32_t)(uint8_t)inp->bytes[pos - 1];
             uint32_t cur = inp->unicode
                                ? (pos < inp->nunits ? inp->cps[pos] : 0)
-                               : (pos < inp->nunits ? inp->bytes[pos] : 0);
+                               : (pos < inp->nunits
+                                      ? (uint32_t)(uint8_t)inp->bytes[pos]
+                                      : 0);
             if (prev == '\n')
                 return true;
             if (prev == '\r' && cur != '\n')
@@ -2747,10 +2750,14 @@ static bool assertion_ok(const struct mt_regex *re, const struct eng_inst *in,
                 return inp->cps[pos] == '\n';
             return inp->bytes[pos] == '\n';
         } else {
-            uint32_t cur = inp->unicode ? inp->cps[pos] : inp->bytes[pos];
+            uint32_t cur = inp->unicode
+                               ? inp->cps[pos]
+                               : (uint32_t)(uint8_t)inp->bytes[pos];
             uint32_t prev = inp->unicode
                                 ? (pos > 0 ? inp->cps[pos - 1] : 0)
-                                : (pos > 0 ? inp->bytes[pos - 1] : 0);
+                                : (pos > 0
+                                       ? (uint32_t)(uint8_t)inp->bytes[pos - 1]
+                                       : 0);
             if (cur == '\r')
                 return true;
             if (cur == '\n' && prev != '\r')

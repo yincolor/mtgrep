@@ -10,6 +10,14 @@
 
 include(FetchContent)
 
+# Newer CMake versions warn when third-party projects do not set policies
+# introduced after their cmake_minimum_required().  Enable the normalized
+# install() behavior when the policy exists; older CMake simply skips this.
+if(POLICY CMP0177)
+    cmake_policy(SET CMP0177 NEW)
+    set(CMAKE_POLICY_DEFAULT_CMP0177 NEW)
+endif()
+
 option(MTGREP_USE_SYSTEM_DEPS
        "Use system PCRE2/liblzma/zlib instead of FetchContent" OFF)
 
@@ -79,7 +87,15 @@ else()
     # ---- xz / liblzma (single-threaded stream decoder only) ----
     set(XZ_TOOLS   OFF CACHE BOOL "" FORCE)
     set(XZ_DOC     OFF CACHE BOOL "" FORCE)
-    set(XZ_NLS     OFF CACHE BOOL "" FORCE)
+    # xz uses ENABLE_NLS (not XZ_NLS).  Preserve any user-provided value.
+    if(DEFINED ENABLE_NLS)
+        set(_MT_ENABLE_NLS_SAVED "${ENABLE_NLS}")
+        set(_MT_ENABLE_NLS_WAS_DEFINED ON)
+    else()
+        set(_MT_ENABLE_NLS_WAS_DEFINED OFF)
+    endif()
+    set(ENABLE_NLS OFF CACHE BOOL "" FORCE)
+    set(ENABLE_NLS OFF)
     set(XZ_SCRIPTS OFF CACHE BOOL "" FORCE)
     set(XZ_TESTS   OFF CACHE BOOL "" FORCE)
 
@@ -88,6 +104,29 @@ else()
         GIT_TAG        v5.6.3
         GIT_SHALLOW    TRUE
         ${MT_FC_EXCLUDE})
+
+    # PCRE2 10.44 still declares cmake_minimum_required(VERSION 3.5), which
+    # triggers a deprecation warning on CMake 4.x.  Suppress deprecation
+    # warnings only while configuring the vendored dependencies, then restore
+    # the caller's setting.
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "4.0")
+        # CMAKE_WARN_DEPRECATED is consulted as a cache variable by
+        # cmake_minimum_required(), so modify the cache entry and restore it.
+        if(DEFINED CMAKE_WARN_DEPRECATED)
+            set(_MT_WARN_DEPRECATED_SAVED "${CMAKE_WARN_DEPRECATED}")
+            set(_MT_WARN_DEPRECATED_WAS_DEFINED ON)
+        else()
+            set(_MT_WARN_DEPRECATED_WAS_DEFINED OFF)
+        endif()
+        if(DEFINED CACHE{CMAKE_WARN_DEPRECATED})
+            set(_MT_WARN_DEPRECATED_CACHE_SAVED "$CACHE{CMAKE_WARN_DEPRECATED}")
+            set(_MT_WARN_DEPRECATED_CACHE_DEFINED ON)
+        else()
+            set(_MT_WARN_DEPRECATED_CACHE_DEFINED OFF)
+        endif()
+        set(CMAKE_WARN_DEPRECATED OFF CACHE BOOL "" FORCE)
+        set(CMAKE_WARN_DEPRECATED OFF)
+    endif()
 
     if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.28")
         FetchContent_MakeAvailable(pcre2 zlib xz)
@@ -104,6 +143,34 @@ else()
                              EXCLUDE_FROM_ALL)
         endforeach()
     endif()
+
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "4.0")
+        if(_MT_WARN_DEPRECATED_CACHE_DEFINED)
+            set(CMAKE_WARN_DEPRECATED "${_MT_WARN_DEPRECATED_CACHE_SAVED}"
+                CACHE BOOL "" FORCE)
+        else()
+            unset(CMAKE_WARN_DEPRECATED CACHE)
+        endif()
+        if(_MT_WARN_DEPRECATED_WAS_DEFINED)
+            set(CMAKE_WARN_DEPRECATED "${_MT_WARN_DEPRECATED_SAVED}")
+        else()
+            unset(CMAKE_WARN_DEPRECATED)
+        endif()
+        unset(_MT_WARN_DEPRECATED_SAVED)
+        unset(_MT_WARN_DEPRECATED_WAS_DEFINED)
+        unset(_MT_WARN_DEPRECATED_CACHE_SAVED)
+        unset(_MT_WARN_DEPRECATED_CACHE_DEFINED)
+    endif()
+
+    if(_MT_ENABLE_NLS_WAS_DEFINED)
+        set(ENABLE_NLS "${_MT_ENABLE_NLS_SAVED}" CACHE BOOL "" FORCE)
+        set(ENABLE_NLS "${_MT_ENABLE_NLS_SAVED}")
+    else()
+        unset(ENABLE_NLS CACHE)
+        unset(ENABLE_NLS)
+    endif()
+    unset(_MT_ENABLE_NLS_SAVED)
+    unset(_MT_ENABLE_NLS_WAS_DEFINED)
 
     # Restore for mtgrep's own tests (include(CTest) happens later).
     set(BUILD_TESTING "${_MT_BUILD_TESTING_SAVED}" CACHE BOOL "Build tests" FORCE)
